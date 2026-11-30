@@ -960,11 +960,25 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
             });
         }
 
-        let userSelectedModel = gmGet('GEMINI_MODEL', 'gemini-3.1-flash-lite');
-        const candidateModels = [userSelectedModel, 'gemini-3.1-flash-lite', 'gemini-2.5-flash', 'gemini-2.5-pro'];
+        let userSelectedModel = gmGet('GEMINI_MODEL', 'gemini-3.8-flash');
+        const deprecatedModels = ['gemini-1.5-flash', 'gemini-1.5-pro', 'gemini-2.0-flash', 'gemini-2.0-flash-lite', 'gemini-2.5-flash', 'gemini-2.5-pro'];
+        if (!userSelectedModel || deprecatedModels.includes(userSelectedModel)) {
+            userSelectedModel = 'gemini-3.8-flash';
+            gmSet('GEMINI_MODEL', userSelectedModel);
+        }
+        const candidateModels = [
+            userSelectedModel,
+            'gemini-3.8-flash',
+            'gemini-3.5-flash-lite',
+            'gemini-3.6-flash',
+            'gemini-3.1-flash-lite',
+            'gemini-3.1-flash-lite-preview',
+            'gemini-3-flash-preview'
+        ];
         const uniqueModels = Array.from(new Set(candidateModels.filter(Boolean)));
 
         let lastError = null;
+        const errorSummary = [];
         for (let kIdx = 0; kIdx < apiKeys.length; kIdx++) {
             const currentApiKey = apiKeys[kIdx];
             for (const model of uniqueModels) {
@@ -996,7 +1010,12 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
                             if (status >= 200 && status < 300) {
                                 try {
                                     const resJson = JSON.parse(text);
-                                    const rawOut = resJson.candidates[0].content.parts[0].text;
+                                    const cand = resJson && resJson.candidates && resJson.candidates[0];
+                                    const rawOut = cand && cand.content && cand.content.parts && cand.content.parts[0] && cand.content.parts[0].text;
+                                    if (!rawOut) {
+                                        const reason = (cand && cand.finishReason) || (resJson && resJson.promptFeedback && resJson.promptFeedback.blockReason) || 'EMPTY_RESPONSE';
+                                        throw new Error(`Không có nội dung trả về (${reason})`);
+                                    }
                                     const cleanJsonStr = rawOut.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
                                     const parsed = JSON.parse(cleanJsonStr);
                                     resolve({
@@ -1040,10 +1059,11 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
                     return result;
                 } catch (err) {
                     lastError = err;
+                    errorSummary.push(`Key#${kIdx + 1}/${model}: ${err.message}`);
                 }
             }
         }
-        throw lastError || new Error('Tất cả Gemini API Key / Model đều thất bại.');
+        throw new Error(errorSummary.length > 0 ? errorSummary.join(' | ') : (lastError ? lastError.message : 'Tất cả Gemini API Key / Model đều thất bại.'));
     }
 
     // ==========================================
@@ -1134,11 +1154,16 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
                     </div>
                     <div class="da-form-group" style="display: flex; gap: 12px;">
                         <div style="flex: 1;">
-                            <label class="da-form-label">Model AI:</label>
+                            <label class="da-form-label" style="display:flex;justify-content:space-between;align-items:center;">
+                                <span>Model AI:</span>
+                                <button type="button" id="da-refresh-models-btn" style="font-size:11px;padding:1px 6px;border:1px solid #cbd5e1;border-radius:4px;background:#f8fafc;cursor:pointer;">🔄 Quét từ Key</button>
+                            </label>
                             <select id="da-model-select" class="da-select">
-                                <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite</option>
-                                <option value="gemini-2.5-flash">gemini-2.5-flash</option>
-                                <option value="gemini-2.5-pro">gemini-2.5-pro</option>
+                                <option value="gemini-3.8-flash">gemini-3.8-flash (Free)</option>
+                                <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Free)</option>
+                                <option value="gemini-3.6-flash">gemini-3.6-flash (Free)</option>
+                                <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite (Free)</option>
+                                <option value="gemini-3-flash-preview">gemini-3-flash-preview (Free)</option>
                             </select>
                         </div>
                         <div style="flex: 1;">
@@ -1293,27 +1318,44 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
     const miniProgressEl = document.createElement('div');
     miniProgressEl.className = 'da-mini-progress';
     miniProgressEl.id = 'da-mini-progress';
-    miniProgressEl.innerHTML = `<span id="da-mini-progress-spin">⏳</span><span id="da-mini-progress-text">Đang xử lý...</span><span id="da-mini-progress-pct" style="color:#38bdf8;margin-left:auto;">0%</span>`;
+    miniProgressEl.innerHTML = `<span id="da-mini-progress-spin">⏳</span><span id="da-mini-progress-text" style="max-width:420px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Đang xử lý...</span><span id="da-mini-progress-pct" style="color:#38bdf8;margin-left:auto;">0%</span><button type="button" id="da-mini-progress-close" style="display:none;background:none;border:none;color:#fff;font-size:15px;cursor:pointer;margin-left:6px;line-height:1;" title="Đóng">&times;</button>`;
     document.body.appendChild(miniProgressEl);
 
-    function setProgress(pct, label) {
+    const miniCloseBtn = document.getElementById('da-mini-progress-close');
+    if (miniCloseBtn) {
+        miniCloseBtn.onclick = (e) => {
+            e.stopPropagation();
+            miniProgressEl.style.display = 'none';
+        };
+    }
+    miniProgressEl.onclick = () => {
+        modalOverlay.classList.add('show');
+    };
+
+    function setProgress(pct, label, isError = false) {
         const clamped = Math.max(0, Math.min(100, Math.round(pct)));
         const wrap = document.getElementById('da-progress-wrap');
         const fill = document.getElementById('da-progress-fill');
         const lbl = document.getElementById('da-progress-label');
         const pctEl = document.getElementById('da-progress-pct');
         if (wrap) wrap.style.display = 'block';
-        if (fill) fill.style.width = `${clamped}%`;
+        if (fill) {
+            fill.style.width = `${clamped}%`;
+            fill.style.background = isError ? '#dc2626' : 'linear-gradient(90deg, #0078d4, #10b981)';
+        }
         if (lbl && label) lbl.textContent = label;
-        if (pctEl) pctEl.textContent = `${clamped}%`;
+        if (pctEl) pctEl.textContent = isError ? 'Lỗi' : `${clamped}%`;
 
         miniProgressEl.style.display = 'flex';
+        miniProgressEl.style.background = isError ? '#991b1b' : '#0f172a';
+        miniProgressEl.style.cursor = 'pointer';
         const mTxt = document.getElementById('da-mini-progress-text');
         const mPct = document.getElementById('da-mini-progress-pct');
         const mSpin = document.getElementById('da-mini-progress-spin');
         if (mTxt && label) mTxt.textContent = label;
-        if (mPct) mPct.textContent = `${clamped}%`;
-        if (mSpin) mSpin.textContent = clamped >= 100 ? '✅' : '⏳';
+        if (mPct) mPct.textContent = isError ? 'Xem' : `${clamped}%`;
+        if (mSpin) mSpin.textContent = isError ? '❌' : (clamped >= 100 ? '✅' : '⏳');
+        if (miniCloseBtn) miniCloseBtn.style.display = isError ? 'inline-block' : 'none';
     }
 
     function hideProgressDelayed(ms = 2500) {
@@ -1446,7 +1488,22 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
 
     function loadSettingsToUI() {
         document.getElementById('da-api-keys-input').value = getApiKeyList().join('\n');
-        document.getElementById('da-model-select').value = gmGet('GEMINI_MODEL', 'gemini-3.1-flash-lite');
+        const modelSel = document.getElementById('da-model-select');
+        let savedModel = gmGet('GEMINI_MODEL', 'gemini-3.8-flash');
+        const oldDepr = ['gemini-1.5-flash', 'gemini-1.5-pro', 'gemini-2.0-flash', 'gemini-2.0-flash-lite', 'gemini-2.5-flash', 'gemini-2.5-pro'];
+        if (!savedModel || oldDepr.includes(savedModel)) {
+            savedModel = 'gemini-3.8-flash';
+            gmSet('GEMINI_MODEL', savedModel);
+        }
+        if (modelSel) {
+            if (!Array.from(modelSel.options).some(o => o.value === savedModel)) {
+                const opt = document.createElement('option');
+                opt.value = savedModel;
+                opt.textContent = savedModel;
+                modelSel.appendChild(opt);
+            }
+            modelSel.value = savedModel;
+        }
         document.getElementById('da-cover-quality-select').value = gmGet('COVER_IMAGE_QUALITY', 'fast');
         document.getElementById('da-opt-isnew').checked = Boolean(gmGet('FORM_OPT_ISNEW', true));
         document.getElementById('da-opt-ishot').checked = Boolean(gmGet('FORM_OPT_ISHOT', false));
@@ -1485,6 +1542,56 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
         document.getElementById('da-custom-prompt-input').value = DEFAULT_PROMPTS[pKey] || DEFAULT_PROMPTS['default'];
         logStatus(`Đã khôi phục Prompt gốc cho mục "${pKey}".`, 'info');
     };
+
+    const refreshModelsBtn = document.getElementById('da-refresh-models-btn');
+    if (refreshModelsBtn) {
+        refreshModelsBtn.onclick = () => {
+            const rawKeys = document.getElementById('da-api-keys-input').value.trim();
+            const firstKey = rawKeys.split(/[\n,;]+/).map(s => s.trim()).find(Boolean) || getApiKeyList()[0];
+            if (!firstKey) {
+                alert('Vui lòng nhập ít nhất 1 Gemini API Key trước khi quét.');
+                return;
+            }
+            refreshModelsBtn.disabled = true;
+            refreshModelsBtn.textContent = '⏳ Đang quét...';
+            const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${firstKey}`;
+            const handleList = (status, text) => {
+                refreshModelsBtn.disabled = false;
+                refreshModelsBtn.textContent = '🔄 Quét từ Key';
+                if (status >= 200 && status < 300) {
+                    try {
+                        const data = JSON.parse(text);
+                        const valid = (data.models || [])
+                            .filter(m => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
+                            .map(m => (m.name || '').replace(/^models\//, ''))
+                            .filter(n => n.startsWith('gemini-') && !n.includes('tts') && !n.includes('image') && !n.includes('embedding'));
+                        const sel = document.getElementById('da-model-select');
+                        if (sel && valid.length > 0) {
+                            const prev = sel.value;
+                            sel.innerHTML = valid.map(m => `<option value="${m}">${m}</option>`).join('');
+                            if (valid.includes(prev)) sel.value = prev;
+                            alert(`Tìm thấy ${valid.length} model khả dụng cho Key của bạn!`);
+                        }
+                    } catch (e) {
+                        alert('Lỗi đọc danh sách model: ' + e.message);
+                    }
+                } else {
+                    alert(`Không thể lấy danh sách model (HTTP ${status}).`);
+                }
+            };
+            if (typeof GM_xmlhttpRequest !== 'undefined') {
+                GM_xmlhttpRequest({
+                    method: 'GET',
+                    url,
+                    timeout: 15000,
+                    onload: (r) => handleList(r.status, r.responseText),
+                    onerror: () => { refreshModelsBtn.disabled = false; refreshModelsBtn.textContent = '🔄 Quét từ Key'; alert('Lỗi mạng.'); }
+                });
+            } else {
+                fetch(url).then(async r => handleList(r.status, await r.text())).catch(() => { refreshModelsBtn.disabled = false; refreshModelsBtn.textContent = '🔄 Quét từ Key'; });
+            }
+        };
+    }
 
     // ==========================================
     // 9. XỬ LÝ CHÍNH KHI BẤM BẮT ĐẦU
@@ -1769,9 +1876,10 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
             }, 1000);
         } catch (err) {
             console.error('[DucAn Auto Article]', err);
-            setProgress(0, '❌ Đã dừng do gặp lỗi');
-            hideProgressDelayed(3000);
-            logStatus('Lỗi: ' + (err.message || err), 'error');
+            const errMsg = (err && err.message) ? err.message : String(err || 'Lỗi không xác định');
+            setProgress(0, `Lỗi: ${errMsg}`, true);
+            logStatus('Lỗi: ' + errMsg, 'error');
+            modalOverlay.classList.add('show');
         } finally {
             startProcessBtn.disabled = false;
             startProcessBtn.textContent = '🚀 Phân tích AI & Điền Form';
