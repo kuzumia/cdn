@@ -88,13 +88,21 @@ Nội dung trích xuất:
 {extractedText}
 """
 
+Danh sách chuyên mục hiện có trên Cổng:
+{availableCategories}
+
+QUY TẮC TIÊU ĐỀ BẮT BUỘC:
+- KHÔNG viết IN HOA toàn bộ tiêu đề! Phải dùng chữ thường chuẩn (Sentence case: chỉ viết hoa chữ cái đầu câu, tên riêng, địa danh và từ viết tắt như UBND, HĐND, CNTT, TTHC...).
+- Ví dụ đúng: "Thông báo về việc tổ chức đánh giá khả năng ứng dụng công nghệ thông tin đối với..."
+
 YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
 {
   "documentCode": "Số/Ký hiệu văn bản nếu có (VD: 123/TB-UBND), để rỗng nếu không phải văn bản hành chính",
   "documentDate": "Ngày ký ban hành văn bản (định dạng DD/MM/YYYY, VD: 30/11/2026. Lấy ngày ban hành của chính văn bản này, không lấy ngày văn bản viện dẫn)",
   "issuerLevel": "xa nếu là văn bản của UBND/Đảng ủy/HĐND/MTTQ xã Đức An; tinh_tw nếu là văn bản của Tỉnh hoặc Trung ương",
-  "title": "Tiêu đề ngắn gọn, chuẩn văn phong hành chính / báo chí (IN HOA HOẶC VIẾT HOA ĐÚNG QUY TẮC)",
+  "title": "Tiêu đề chuẩn chữ thường (Sentence case), ngắn gọn, đúng văn phong hành chính / báo chí",
   "summaryText": "Đoạn tóm tắt ngắn gọn 2-3 câu nêu bật nội dung chính của văn bản/bài viết.",
+  "suggestedCategories": ["Chọn 1 đến 3 tên chuyên mục phù hợp nhất từ Danh sách chuyên mục hiện có ở trên"],
   "contentHtml": "<p>Nội dung chi tiết bài viết trình bày mạch lạc bằng thẻ HTML (<p>, <strong>, <ul>, <li>, <table> nếu có số liệu). Kết thúc bằng lời kêu gọi hoặc thông báo công khai phù hợp.</p>"
 }`,
 
@@ -749,14 +757,145 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
         return matchedNames;
     }
 
+    function normalizeTitleCase(rawTitle) {
+        const title = String(rawTitle || '').trim();
+        if (!title) return '';
+        const letters = title.replace(/[^A-Za-zÀ-ỹ]/g, '');
+        const upperLetters = letters.replace(/[^A-ZÀÁÂÃÈÉÊÌÍÒÓÔÕÙÚĂĐĨŨƠƯẠ-Ỹ]/g, '');
+        // Nếu tiêu đề đang bị IN HOA > 65% ký tự chữ thì tự động chuyển về Sentence case chuẩn
+        if (letters.length > 10 && (upperLetters.length / letters.length) > 0.65) {
+            let s = title.toLowerCase();
+            s = s.charAt(0).toUpperCase() + s.slice(1);
+            // Khôi phục viết hoa các từ viết tắt & địa danh phổ biến
+            const preserveMap = [
+                [/\bubnd\b/gi, 'UBND'],
+                [/\bhđnd\b/gi, 'HĐND'],
+                [/\bmttq\b/gi, 'MTTQ'],
+                [/\bcntt\b/gi, 'CNTT'],
+                [/\btthc\b/gi, 'TTHC'],
+                [/\bcchc\b/gi, 'CCHC'],
+                [/\bqđ-ubnd\b/gi, 'QĐ-UBND'],
+                [/\btb-ubnd\b/gi, 'TB-UBND'],
+                [/\bnq-hđnd\b/gi, 'NQ-HĐND'],
+                [/\bnđ-cp\b/gi, 'NĐ-CP'],
+                [/\bđức an\b/gi, 'Đức An'],
+                [/\blâm đồng\b/gi, 'Lâm Đồng'],
+                [/\bđắk nông\b/gi, 'Đắk Nông'],
+                [/\bviệt nam\b/gi, 'Việt Nam']
+            ];
+            preserveMap.forEach(([re, rep]) => { s = s.replace(re, rep); });
+            return s;
+        }
+        return title;
+    }
+
+    function cropTo16x9Canvas(srcElement, isDocumentPage) {
+        const targetW = 1200;
+        const targetH = 675; // Tỉ lệ chuẩn 16:9
+        const outCanvas = document.createElement('canvas');
+        outCanvas.width = targetW;
+        outCanvas.height = targetH;
+        const ctx = outCanvas.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, targetW, targetH);
+
+        const srcW = srcElement.width || srcElement.naturalWidth;
+        const srcH = srcElement.height || srcElement.naturalHeight;
+        if (!srcW || !srcH) return outCanvas;
+
+        if (isDocumentPage) {
+            // Với trang văn bản A4: fit vừa chiều rộng 1200px và cắt phần đầu (quốc hiệu + tiêu đề + mở đầu)
+            const scale = targetW / srcW;
+            const drawH = srcH * scale;
+            ctx.drawImage(srcElement, 0, 0, srcW, srcH, 0, 0, targetW, drawH);
+        } else {
+            // Với ảnh thường: cover-crop căn giữa chuẩn 16:9
+            const scale = Math.max(targetW / srcW, targetH / srcH);
+            const drawW = srcW * scale;
+            const drawH = srcH * scale;
+            const dx = (targetW - drawW) / 2;
+            const dy = (targetH - drawH) / 2;
+            ctx.drawImage(srcElement, 0, 0, srcW, srcH, dx, dy, drawW, drawH);
+        }
+        return outCanvas;
+    }
+
+    function getAvailableCategoriesFromTree(doc) {
+        if (!doc) return [];
+        const treeEl = doc.getElementById('ctrlAI9_fvArticle_trvArticleCategory');
+        if (!treeEl) return [];
+        const names = [];
+        treeEl.querySelectorAll('li.rtLI span.rtIn').forEach(sp => {
+            const t = (sp.textContent || '').trim();
+            if (t) names.push(t);
+        });
+        return names;
+    }
+
+    function highlightSuggestedCategoriesInTree(doc, suggestedList) {
+        if (!doc || !suggestedList || suggestedList.length === 0) return [];
+        const treeEl = doc.getElementById('ctrlAI9_fvArticle_trvArticleCategory');
+        if (!treeEl) return [];
+
+        // Xóa gợi ý cũ nếu có
+        treeEl.querySelectorAll('.da-cat-suggested-badge').forEach(b => b.remove());
+        treeEl.querySelectorAll('span.rtIn.da-cat-suggested').forEach(sp => {
+            sp.classList.remove('da-cat-suggested');
+            sp.style.backgroundColor = '';
+            sp.style.border = '';
+            sp.style.borderRadius = '';
+            sp.style.padding = '';
+            sp.style.fontWeight = '';
+            sp.style.color = '';
+        });
+
+        const targetsNorm = suggestedList.map(t => normalizeVn(t)).filter(Boolean);
+        const highlighted = [];
+        let firstHighlightedEl = null;
+
+        treeEl.querySelectorAll('li.rtLI span.rtIn').forEach(span => {
+            const labelNorm = normalizeVn(span.textContent || '');
+            if (!labelNorm) return;
+            const isMatch = targetsNorm.some(t => labelNorm === t || labelNorm.includes(t) || t.includes(labelNorm));
+            if (isMatch) {
+                span.classList.add('da-cat-suggested');
+                span.style.backgroundColor = '#fef08a';
+                span.style.border = '1.5px solid #eab308';
+                span.style.borderRadius = '5px';
+                span.style.padding = '1px 6px';
+                span.style.fontWeight = '700';
+                span.style.color = '#854d0e';
+
+                const badge = doc.createElement('span');
+                badge.className = 'da-cat-suggested-badge';
+                badge.textContent = ' ✨ Gợi ý';
+                badge.style.cssText = 'font-size:11px; color:#b45309; font-weight:700; margin-left:4px;';
+                span.appendChild(badge);
+
+                highlighted.push((span.textContent || '').replace('✨ Gợi ý', '').trim());
+                if (!firstHighlightedEl) firstHighlightedEl = span;
+            }
+        });
+
+        if (firstHighlightedEl && typeof firstHighlightedEl.scrollIntoView === 'function') {
+            try { firstHighlightedEl.scrollIntoView({ block: 'center', behavior: 'smooth' }); } catch (e) { }
+        }
+        return highlighted;
+    }
+
     // ==========================================
     // 7. GỌI GEMINI AI (MULTI-KEY & MULTI-MODEL FALLBACK)
     // ==========================================
-    async function callGeminiAI(extractedText, filename, base64CoverImage, promptKey, apiKeys) {
+    async function callGeminiAI(extractedText, filename, base64CoverImage, promptKey, apiKeys, availableCats = []) {
         let templatePrompt = gmGet('CUSTOM_PROMPT_' + promptKey, null) || DEFAULT_PROMPTS[promptKey] || DEFAULT_PROMPTS['default'];
+        const catsText = availableCats.length > 0 ? availableCats.map(c => `- ${c}`).join('\n') : '(Chưa tải được danh sách chuyên mục)';
         templatePrompt = templatePrompt
             .replace(/\{filename\}/g, filename || '')
+            .replace(/\{availableCategories\}/g, catsText)
             .replace(/\{extractedText\}/g, extractedText || 'Văn bản dạng hình ảnh scan.');
+        if (!templatePrompt.includes(catsText) && availableCats.length > 0) {
+            templatePrompt += `\n\nDANH SÁCH CHUYÊN MỤC HIỆN CÓ (hãy chọn 1-3 tên phù hợp nhất trả về trong mảng "suggestedCategories"):\n${catsText}\nLƯU Ý: Tiêu đề "title" KHÔNG viết IN HOA toàn bộ, hãy viết hoa chữ cái đầu câu và tên riêng/viết tắt.`;
+        }
 
         const parts = [{ text: templatePrompt }];
         if (base64CoverImage) {
@@ -792,6 +931,7 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
                                         issuerLevel: { type: 'STRING' },
                                         title: { type: 'STRING' },
                                         summaryText: { type: 'STRING' },
+                                        suggestedCategories: { type: 'ARRAY', items: { type: 'STRING' } },
                                         contentHtml: { type: 'STRING' }
                                     },
                                     required: ['title', 'contentHtml']
@@ -812,6 +952,7 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
                                         issuerLevel: parsed.issuerLevel || '',
                                         title: parsed.title || '',
                                         summaryText: parsed.summaryText || '',
+                                        suggestedCategories: Array.isArray(parsed.suggestedCategories) ? parsed.suggestedCategories : [],
                                         contentHtml: parsed.contentHtml || ''
                                     });
                                 } catch (parseErr) {
@@ -882,8 +1023,12 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
                                 ${Object.entries(PROMPT_LABELS).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}
                             </select>
                         </div>
-                        <div style="padding-top: 20px;">
-                            <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; cursor: pointer; font-weight: 600; color: #0f172a;">
+                        <div style="padding-top: 20px; display: flex; gap: 12px; align-items: center;">
+                            <label style="display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; cursor: pointer; font-weight: 600; color: #0f172a;" title="Cắt sẵn ảnh đại diện đúng chuẩn 16:9 (1200x675)">
+                                <input type="checkbox" id="da-chk-crop-16x9" ${gmGet('COVER_CROP_16X9', true) ? 'checked' : ''}>
+                                Cắt bìa 16:9
+                            </label>
+                            <label style="display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; cursor: pointer; font-weight: 600; color: #0f172a;">
                                 <input type="checkbox" id="da-chk-plus-one-day" ${isPlusOneDayForPublishDate ? 'checked' : ''}>
                                 +1 ngày (VB cấp Xã)
                             </label>
@@ -1079,6 +1224,13 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
     dropzone.ondragleave = () => dropzone.classList.remove('dragover');
     dropzone.ondrop = (e) => { e.preventDefault(); dropzone.classList.remove('dragover'); addFiles(e.dataTransfer.files); };
 
+    const chkCrop16x9 = document.getElementById('da-chk-crop-16x9');
+    if (chkCrop16x9) {
+        chkCrop16x9.onchange = (e) => {
+            gmSet('COVER_CROP_16X9', e.target.checked);
+        };
+    }
+
     document.getElementById('da-chk-plus-one-day').onchange = (e) => {
         isPlusOneDayForPublishDate = e.target.checked;
         gmSet('IS_PLUS_ONE_DAY_FOR_PUBLISH_DATE', isPlusOneDayForPublishDate);
@@ -1149,9 +1301,11 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
             // Bước 1: Mở popup Insert Iframe nếu chưa mở
             let iframe = await ensureCreateFormIsOpen(logStatus);
 
-            // Bước 2: Tạo ảnh bìa từ trang 1 PDF hoặc file ảnh
+            // Bước 2: Tạo ảnh bìa từ trang 1 PDF hoặc file ảnh (hỗ trợ cắt sẵn 16:9 1200x675)
             let coverItem = stagedFiles.find(f => f.isCover) || stagedFiles[0];
             let coverImageFile = null;
+            let fullCoverDataUrl = null;
+            const shouldCrop16x9 = chkCrop16x9 ? chkCrop16x9.checked : Boolean(gmGet('COVER_CROP_16X9', true));
 
             if (coverItem && /\.pdf$/i.test(coverItem.file.name)) {
                 logStatus(`Đang render Trang 1 của "${coverItem.file.name}" làm ảnh bìa...`, 'info');
@@ -1165,15 +1319,36 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
                 canvas.width = viewport.width;
                 canvas.height = viewport.height;
                 await page1.render({ canvasContext: ctx, viewport }).promise;
-                const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', coverCfg.quality));
-                const coverName = coverItem.file.name.replace(/\.[^/.]+$/, '') + '_cover.jpg';
+
+                // Giữ bản full Trang 1 gửi cho Gemini Vision đọc đủ chữ & ngày ký ở cuối trang
+                fullCoverDataUrl = canvas.toDataURL('image/jpeg', 0.82);
+
+                const outputCanvas = shouldCrop16x9 ? cropTo16x9Canvas(canvas, true) : canvas;
+                const blob = await new Promise(resolve => outputCanvas.toBlob(resolve, 'image/jpeg', coverCfg.quality));
+                const coverName = coverItem.file.name.replace(/\.[^/.]+$/, '') + (shouldCrop16x9 ? '_cover_16x9.jpg' : '_cover.jpg');
                 coverImageFile = new File([blob], coverName, { type: 'image/jpeg' });
 
                 document.getElementById('da-cover-preview').src = URL.createObjectURL(blob);
-                document.getElementById('da-preview-info').textContent = `${coverName} (${(blob.size / 1024).toFixed(1)} KB)`;
+                document.getElementById('da-preview-info').textContent = `${coverName} (${outputCanvas.width}×${outputCanvas.height}px, ${(blob.size / 1024).toFixed(1)} KB)`;
                 document.getElementById('da-preview-area').style.display = 'flex';
             } else if (coverItem && coverItem.file.type.startsWith('image/')) {
-                coverImageFile = coverItem.file;
+                if (shouldCrop16x9) {
+                    const imgEl = await new Promise((res, rej) => {
+                        const im = new Image();
+                        im.onload = () => res(im);
+                        im.onerror = rej;
+                        im.src = URL.createObjectURL(coverItem.file);
+                    });
+                    const croppedCanvas = cropTo16x9Canvas(imgEl, false);
+                    const blob = await new Promise(resolve => croppedCanvas.toBlob(resolve, 'image/jpeg', 0.88));
+                    const coverName = coverItem.file.name.replace(/\.[^/.]+$/, '') + '_16x9.jpg';
+                    coverImageFile = new File([blob], coverName, { type: 'image/jpeg' });
+                    document.getElementById('da-cover-preview').src = URL.createObjectURL(blob);
+                    document.getElementById('da-preview-info').textContent = `${coverName} (1200×675px, ${(blob.size / 1024).toFixed(1)} KB)`;
+                    document.getElementById('da-preview-area').style.display = 'flex';
+                } else {
+                    coverImageFile = coverItem.file;
+                }
             }
 
             // Bước 3: Trích xuất toàn bộ văn bản từ các file PDF được chọn gửi AI
@@ -1196,7 +1371,9 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
             }
 
             let base64Cover = null;
-            if (coverImageFile) {
+            if (fullCoverDataUrl) {
+                base64Cover = fullCoverDataUrl.split(',')[1] || null;
+            } else if (coverImageFile) {
                 base64Cover = await new Promise(res => {
                     const reader = new FileReader();
                     reader.onloadend = () => res(reader.result ? reader.result.split(',')[1] : null);
@@ -1204,13 +1381,16 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
                 });
             }
 
-            // Bước 4: Gọi Gemini AI
+            // Bước 4: Đọc danh sách chuyên mục thật từ Form & Gọi Gemini AI
+            const initDoc = iframe.contentDocument || (iframe.contentWindow && iframe.contentWindow.document);
+            const availableCats = getAvailableCategoriesFromTree(initDoc);
             const pKey = promptSelect.value || 'default';
             logStatus(`Đang gửi dữ liệu tới Gemini AI (Mẫu: ${PROMPT_LABELS[pKey] || pKey})...`, 'info');
-            const aiResult = await callGeminiAI(combinedText, (geminiFiles[0] || stagedFiles[0]).file.name, base64Cover, pKey, apiKeys);
+            const aiResult = await callGeminiAI(combinedText, (geminiFiles[0] || stagedFiles[0]).file.name, base64Cover, pKey, apiKeys, availableCats);
             logStatus('Gemini AI đã sinh Tiêu đề, Tóm tắt & Nội dung hoàn tất!', 'success');
 
-            const finalTitle = (aiResult.title || '').trim() || stagedFiles[0].file.name.replace(/\.[^/.]+$/, '');
+            const rawTitle = (aiResult.title || '').trim() || stagedFiles[0].file.name.replace(/\.[^/.]+$/, '');
+            const finalTitle = normalizeTitleCase(rawTitle);
             const cleanDocCode = (aiResult.documentCode || '').replace(/\s*\/\s*/g, '/').trim();
             const pubDateResult = computePublishDate(
                 aiResult.documentDate,
@@ -1331,7 +1511,7 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
             if (chkApproved) chkApproved.checked = Boolean(gmGet('FORM_OPT_APPROVED', true));
             if (chkAutoAvatar && !coverImageFile) chkAutoAvatar.checked = Boolean(gmGet('FORM_OPT_AUTO_AVATAR', false));
 
-            // Chọn chuyên mục trong RadTreeView
+            // Chọn chuyên mục mặc định (nếu đã cấu hình) & Bôi nền vàng nổi bật các chuyên mục gợi ý từ AI
             const rawCats = gmGet('FORM_DEFAULT_CATEGORIES', '');
             const catList = rawCats ? rawCats.split(',').map(s => s.trim()).filter(Boolean) : [];
             if (catList.length === 0 && PROMPT_LABELS[pKey] && pKey !== 'default') {
@@ -1339,7 +1519,21 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
             }
             const ticked = selectCategoryInTree(win, doc, catList);
             if (ticked.length > 0) {
-                logStatus(`Đã tự động chọn chuyên mục: ${ticked.join(', ')}`, 'success');
+                logStatus(`Đã tự động tick chuyên mục mặc định: ${ticked.join(', ')}`, 'success');
+            }
+
+            // Bôi nền nổi bật các chuyên mục gợi ý để người đăng dễ nhìn & chọn
+            const suggestCandidates = Array.isArray(aiResult.suggestedCategories) ? [...aiResult.suggestedCategories] : [];
+            const titleNorm = normalizeVn(finalTitle + ' ' + cleanDocCode);
+            if (suggestCandidates.length === 0) {
+                if (/thong bao|tb-ubnd/i.test(titleNorm)) suggestCandidates.push('Thông báo của UBND', 'Tin hoạt động của Xã');
+                else if (/ngan sach/i.test(titleNorm)) suggestCandidates.push('Công khai ngân sách');
+                else if (/cai cach hanh chinh|cchc|cntt|cong nghe thong tin/i.test(titleNorm)) suggestCandidates.push('CCHC', 'Tin hoạt động của Xã', 'Thông báo của UBND');
+                else suggestCandidates.push('Tin hoạt động của Xã', 'Thông báo của UBND');
+            }
+            const highlighted = highlightSuggestedCategoriesInTree(doc, suggestCandidates);
+            if (highlighted.length > 0) {
+                logStatus(`✨ Đã bôi nền gợi ý chuyên mục: ${highlighted.join(', ')}`, 'info');
             }
 
             recordPublishedDocument(cleanDocCode, finalTitle, stagedFiles[0].file.name);
