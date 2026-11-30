@@ -211,6 +211,7 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
             right: 20px;
             z-index: 999990;
             font-family: 'Segoe UI', Roboto, Arial, sans-serif;
+            display: none;
         }
         .da-floating-btn {
             background: linear-gradient(135deg, #0078d4, #005a9e);
@@ -325,6 +326,57 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
         .da-dropzone:hover, .da-dropzone.dragover {
             border-color: #0078d4;
             background: #eff6ff;
+        }
+        .da-dropzone * {
+            pointer-events: none;
+        }
+        .da-progress-wrap {
+            margin-top: 10px;
+            background: #f1f5f9;
+            border: 1px solid #cbd5e1;
+            border-radius: 8px;
+            padding: 8px 10px;
+            display: none;
+        }
+        .da-progress-head {
+            display: flex;
+            justify-content: space-between;
+            font-size: 12px;
+            font-weight: 700;
+            color: #0f172a;
+            margin-bottom: 6px;
+        }
+        .da-progress-track {
+            width: 100%;
+            height: 8px;
+            background: #e2e8f0;
+            border-radius: 999px;
+            overflow: hidden;
+        }
+        .da-progress-fill {
+            height: 100%;
+            width: 0%;
+            background: linear-gradient(90deg, #0078d4, #10b981);
+            transition: width 0.25s ease;
+        }
+        .da-mini-progress {
+            position: fixed;
+            top: 14px;
+            left: 50%;
+            transform: translateX(-50%);
+            z-index: 1000005;
+            background: #0f172a;
+            color: #ffffff;
+            padding: 8px 16px;
+            border-radius: 999px;
+            box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+            font-family: 'Segoe UI', Roboto, Arial, sans-serif;
+            font-size: 12.5px;
+            font-weight: 600;
+            display: none;
+            align-items: center;
+            gap: 10px;
+            min-width: 280px;
         }
         .da-file-list {
             width: 100%;
@@ -1061,6 +1113,15 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
                     </div>
 
                     <button type="button" class="da-btn-primary" id="da-start-process-btn">🚀 Bắt đầu Phân tích AI, Upload & Điền vào Form</button>
+                    <div class="da-progress-wrap" id="da-progress-wrap">
+                        <div class="da-progress-head">
+                            <span id="da-progress-label">Đang xử lý...</span>
+                            <span id="da-progress-pct">0%</span>
+                        </div>
+                        <div class="da-progress-track">
+                            <div class="da-progress-fill" id="da-progress-fill"></div>
+                        </div>
+                    </div>
                     <div class="da-status-box" id="da-status-box">Sẵn sàng. Hãy chọn tệp tin để bắt đầu.</div>
                 </div>
 
@@ -1095,6 +1156,15 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
                             <label style="cursor: pointer;"><input type="checkbox" id="da-opt-ishot"> Tin nổi bật</label>
                             <label style="cursor: pointer;"><input type="checkbox" id="da-opt-approved"> Duyệt hiển thị</label>
                             <label style="cursor: pointer;"><input type="checkbox" id="da-opt-auto-avatar"> Tự lấy ảnh từ chi tiết (nếu không upload bìa)</label>
+                        </div>
+                        <div style="display: flex; gap: 10px; margin-bottom: 8px;">
+                            <div style="flex: 1;">
+                                <label class="da-form-label">Loại tin tức mặc định (* bắt buộc):</label>
+                                <select id="da-opt-loaitt" class="da-select">
+                                    <option value="2">Bài viết (Mặc định)</option>
+                                    <option value="1">Tin</option>
+                                </select>
+                            </div>
                         </div>
                         <label class="da-form-label">Chuyên mục tự động tick theo tên (ngăn cách dấu phẩy, VD: Thông báo của UBND, Tin hoạt động của Xã):</label>
                         <input type="text" id="da-default-categories-input" class="da-input" placeholder="VD: Tin hoạt động của Xã, Thông báo của UBND">
@@ -1218,11 +1288,106 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
         };
     });
 
+    // Mini floating progress pill (luôn nổi trên cùng, kể cả khi popup Form đang mở)
+    const miniProgressEl = document.createElement('div');
+    miniProgressEl.className = 'da-mini-progress';
+    miniProgressEl.id = 'da-mini-progress';
+    miniProgressEl.innerHTML = `<span id="da-mini-progress-spin">⏳</span><span id="da-mini-progress-text">Đang xử lý...</span><span id="da-mini-progress-pct" style="color:#38bdf8;margin-left:auto;">0%</span>`;
+    document.body.appendChild(miniProgressEl);
+
+    function setProgress(pct, label) {
+        const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+        const wrap = document.getElementById('da-progress-wrap');
+        const fill = document.getElementById('da-progress-fill');
+        const lbl = document.getElementById('da-progress-label');
+        const pctEl = document.getElementById('da-progress-pct');
+        if (wrap) wrap.style.display = 'block';
+        if (fill) fill.style.width = `${clamped}%`;
+        if (lbl && label) lbl.textContent = label;
+        if (pctEl) pctEl.textContent = `${clamped}%`;
+
+        miniProgressEl.style.display = 'flex';
+        const mTxt = document.getElementById('da-mini-progress-text');
+        const mPct = document.getElementById('da-mini-progress-pct');
+        const mSpin = document.getElementById('da-mini-progress-spin');
+        if (mTxt && label) mTxt.textContent = label;
+        if (mPct) mPct.textContent = `${clamped}%`;
+        if (mSpin) mSpin.textContent = clamped >= 100 ? '✅' : '⏳';
+    }
+
+    function hideProgressDelayed(ms = 2500) {
+        setTimeout(() => {
+            miniProgressEl.style.display = 'none';
+        }, ms);
+    }
+
+    // Chỉ hiển thị nút "✨ Tạo bài viết AI" khi đang ở trang Quản trị tin tức (có nút Thêm mới hoặc Form Insert)
+    function isNewsManagementReady() {
+        if (findInsertIframe()) return true;
+        if (findAddNewButtonInDoc(document)) return true;
+        const iframes = document.querySelectorAll('iframe');
+        for (const f of iframes) {
+            try {
+                // Chỉ tính các iframe đang thực sự hiển thị (tránh tab ẩn vẫn giữ iframe trong DOM)
+                if (f.offsetParent === null) continue;
+                const src = (f.getAttribute('src') || '');
+                const fDoc = f.contentDocument || (f.contentWindow && f.contentWindow.document);
+                if (!fDoc) continue;
+                const isNewsFrame = src.includes('mid=9') || Boolean(fDoc.getElementById('ctrlAI9_grvListArticle')) || Boolean(fDoc.getElementById('ctrlAI9_fvArticle_txtTitle'));
+                if (isNewsFrame && (findAddNewButtonInDoc(fDoc) || fDoc.getElementById('ctrlAI9_fvArticle_txtTitle'))) {
+                    return true;
+                }
+            } catch (e) { }
+        }
+        return false;
+    }
+
+    function updateFloatingButtonVisibility() {
+        const ready = isNewsManagementReady();
+        wrapper.style.display = ready ? 'block' : 'none';
+    }
+    updateFloatingButtonVisibility();
+    setInterval(updateFloatingButtonVisibility, 800);
+
+    // Kéo thả file (bắt toàn bộ dragenter / dragover / drop trên dropzone lẫn overlay để không bị trình duyệt chặn)
     dropzone.onclick = () => fileInput.click();
     fileInput.onchange = (e) => { addFiles(e.target.files); fileInput.value = ''; };
-    dropzone.ondragover = (e) => { e.preventDefault(); dropzone.classList.add('dragover'); };
-    dropzone.ondragleave = () => dropzone.classList.remove('dragover');
-    dropzone.ondrop = (e) => { e.preventDefault(); dropzone.classList.remove('dragover'); addFiles(e.dataTransfer.files); };
+
+    function handleFilesDrop(e) {
+        e.preventDefault();
+        e.stopPropagation();
+        dropzone.classList.remove('dragover');
+        const dt = e.dataTransfer;
+        if (dt && dt.files && dt.files.length > 0) {
+            addFiles(dt.files);
+            logStatus(`Đã thêm ${dt.files.length} tệp từ thao tác kéo thả.`, 'success');
+        }
+    }
+
+    [dropzone, modalOverlay].forEach(target => {
+        target.addEventListener('dragenter', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            dropzone.classList.add('dragover');
+        });
+        target.addEventListener('dragover', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+            dropzone.classList.add('dragover');
+        });
+        target.addEventListener('dragleave', (e) => {
+            if (e.target === target) dropzone.classList.remove('dragover');
+        });
+        target.addEventListener('drop', handleFilesDrop);
+    });
+
+    window.addEventListener('dragover', (e) => {
+        if (modalOverlay.classList.contains('show')) e.preventDefault();
+    });
+    window.addEventListener('drop', (e) => {
+        if (modalOverlay.classList.contains('show')) e.preventDefault();
+    });
 
     const chkCrop16x9 = document.getElementById('da-chk-crop-16x9');
     if (chkCrop16x9) {
@@ -1248,6 +1413,8 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
         document.getElementById('da-opt-ishot').checked = Boolean(gmGet('FORM_OPT_ISHOT', false));
         document.getElementById('da-opt-approved').checked = Boolean(gmGet('FORM_OPT_APPROVED', true));
         document.getElementById('da-opt-auto-avatar').checked = Boolean(gmGet('FORM_OPT_AUTO_AVATAR', false));
+        const loaittEl = document.getElementById('da-opt-loaitt');
+        if (loaittEl) loaittEl.value = String(gmGet('FORM_OPT_LOAITT', '2'));
         document.getElementById('da-default-categories-input').value = gmGet('FORM_DEFAULT_CATEGORIES', '');
 
         const pKey = promptSelect.value || 'default';
@@ -1263,6 +1430,8 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
         gmSet('FORM_OPT_ISHOT', document.getElementById('da-opt-ishot').checked);
         gmSet('FORM_OPT_APPROVED', document.getElementById('da-opt-approved').checked);
         gmSet('FORM_OPT_AUTO_AVATAR', document.getElementById('da-opt-auto-avatar').checked);
+        const loaittEl = document.getElementById('da-opt-loaitt');
+        if (loaittEl) gmSet('FORM_OPT_LOAITT', loaittEl.value);
         gmSet('FORM_DEFAULT_CATEGORIES', document.getElementById('da-default-categories-input').value.trim());
 
         const pKey = promptSelect.value || 'default';
@@ -1298,10 +1467,12 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
         statusBox.innerHTML = '';
 
         try {
-            // Bước 1: Mở popup Insert Iframe nếu chưa mở
+            // Bước 1: Mở popup Insert Iframe nếu chưa mở (modalOverlay z-index: 999999 vẫn nổi trên để thấy rõ Progress)
+            setProgress(10, 'Bước 1/7: Đang mở form Tạo mới...');
             let iframe = await ensureCreateFormIsOpen(logStatus);
 
             // Bước 2: Tạo ảnh bìa từ trang 1 PDF hoặc file ảnh (hỗ trợ cắt sẵn 16:9 1200x675)
+            setProgress(22, 'Bước 2/7: Đang tạo ảnh bìa 16:9...');
             let coverItem = stagedFiles.find(f => f.isCover) || stagedFiles[0];
             let coverImageFile = null;
             let fullCoverDataUrl = null;
@@ -1352,6 +1523,7 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
             }
 
             // Bước 3: Trích xuất toàn bộ văn bản từ các file PDF được chọn gửi AI
+            setProgress(35, 'Bước 3/7: Đang trích xuất văn bản...');
             const geminiFiles = stagedFiles.filter(f => f.sendToGemini);
             let combinedText = '';
             for (const item of (geminiFiles.length > 0 ? geminiFiles : [stagedFiles[0]])) {
@@ -1382,6 +1554,7 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
             }
 
             // Bước 4: Đọc danh sách chuyên mục thật từ Form & Gọi Gemini AI
+            setProgress(48, 'Bước 4/7: Gemini AI đang đọc & biên tập bài...');
             const initDoc = iframe.contentDocument || (iframe.contentWindow && iframe.contentWindow.document);
             const availableCats = getAvailableCategoriesFromTree(initDoc);
             const pKey = promptSelect.value || 'default';
@@ -1403,6 +1576,7 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
 
             // Bước 5: Upload Ảnh đại diện (nếu có) qua cơ chế PostBack gốc của trang mới
             if (coverImageFile) {
+                setProgress(68, 'Bước 5/7: Đang tải Ảnh đại diện lên máy chủ...');
                 await uploadFilesViaNativePostBack(iframe, [coverImageFile], 'AvatarImage', logStatus);
                 iframe = findInsertIframe() || iframe;
                 logStatus('Đã upload Ảnh đại diện lên hệ thống thành công!', 'success');
@@ -1411,12 +1585,14 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
             // Bước 6: Upload tất cả File đính kèm qua #fupEditor ('AmazonDocument')
             const attachFiles = stagedFiles.map(s => s.file);
             if (attachFiles.length > 0) {
+                setProgress(82, 'Bước 6/7: Đang tải tệp đính kèm lên máy chủ...');
                 await uploadFilesViaNativePostBack(iframe, attachFiles, 'AmazonDocument', logStatus);
                 iframe = findInsertIframe() || iframe;
                 logStatus('Đã upload tệp đính kèm qua hệ thống!', 'success');
             }
 
             // Bước 7: Điền toàn bộ các trường vào Form trong Iframe (sau khi mọi PostBack đã ổn định)
+            setProgress(94, 'Bước 7/7: Đang điền dữ liệu & gợi ý chuyên mục...');
             const win = iframe.contentWindow;
             const doc = iframe.contentDocument || win.document;
 
@@ -1511,6 +1687,14 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
             if (chkApproved) chkApproved.checked = Boolean(gmGet('FORM_OPT_APPROVED', true));
             if (chkAutoAvatar && !coverImageFile) chkAutoAvatar.checked = Boolean(gmGet('FORM_OPT_AUTO_AVATAR', false));
 
+            // Chọn Loại tin tức * (bắt buộc: 1 = Tin, 2 = Bài viết)
+            const drLoaitt = doc.getElementById('ctrlAI9_fvArticle_drloaitt');
+            if (drLoaitt) {
+                const targetLoai = String(gmGet('FORM_OPT_LOAITT', '2'));
+                drLoaitt.value = targetLoai;
+                drLoaitt.dispatchEvent(new Event('change', { bubbles: true }));
+            }
+
             // Chọn chuyên mục mặc định (nếu đã cấu hình) & Bôi nền vàng nổi bật các chuyên mục gợi ý từ AI
             const rawCats = gmGet('FORM_DEFAULT_CATEGORIES', '');
             const catList = rawCats ? rawCats.split(',').map(s => s.trim()).filter(Boolean) : [];
@@ -1537,13 +1721,17 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
             }
 
             recordPublishedDocument(cleanDocCode, finalTitle, stagedFiles[0].file.name);
+            setProgress(100, '🎉 Hoàn tất 100%! Mời kiểm tra Form & bấm Lưu.');
             logStatus('🎉 HOÀN TẤT! Vui lòng kiểm tra lại bài viết trên Form và bấm nút "Lưu".', 'success');
 
             setTimeout(() => {
                 modalOverlay.classList.remove('show');
-            }, 1400);
+                hideProgressDelayed(2200);
+            }, 1000);
         } catch (err) {
             console.error('[DucAn Auto Article]', err);
+            setProgress(0, '❌ Đã dừng do gặp lỗi');
+            hideProgressDelayed(3000);
             logStatus('Lỗi: ' + (err.message || err), 'error');
         } finally {
             startProcessBtn.disabled = false;
