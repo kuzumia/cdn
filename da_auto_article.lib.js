@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         Portal Duc An (ASP.NET) - Tự động tạo bài viết từ tài liệu PDF/Word
+// @name         Portal Duc An - Tự động tạo bài viết từ PDF/Word
 // @namespace    http://tampermonkey.net/
 // @version      1.0.0
-// @description  Chuyển đổi cho cổng thông tin điện tử mới (ducan.lamdong.gov.vn/admin/Main.aspx): kéo thả PDF/Word, render ảnh bìa, phân tích Gemini AI, tự động upload qua form Telerik & điền toàn bộ trường bài viết.
+// @description  Kéo thả PDF/Word, cắt ảnh bìa 16:9, phân tích Gemini AI, tự động upload và điền form bài viết.
 // @author       DA Assistant
 // @match        https://ducan.lamdong.gov.vn/admin/*
 // @match        https://*.lamdong.gov.vn/admin/Main.aspx*
@@ -820,20 +820,21 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
             s = s.charAt(0).toUpperCase() + s.slice(1);
             // Khôi phục viết hoa các từ viết tắt & địa danh phổ biến
             const preserveMap = [
-                [/\bubnd\b/gi, 'UBND'],
-                [/\bhđnd\b/gi, 'HĐND'],
-                [/\bmttq\b/gi, 'MTTQ'],
-                [/\bcntt\b/gi, 'CNTT'],
-                [/\btthc\b/gi, 'TTHC'],
-                [/\bcchc\b/gi, 'CCHC'],
-                [/\bqđ-ubnd\b/gi, 'QĐ-UBND'],
-                [/\btb-ubnd\b/gi, 'TB-UBND'],
-                [/\bnq-hđnd\b/gi, 'NQ-HĐND'],
-                [/\bnđ-cp\b/gi, 'NĐ-CP'],
-                [/\bđức an\b/gi, 'Đức An'],
-                [/\blâm đồng\b/gi, 'Lâm Đồng'],
-                [/\bđắk nông\b/gi, 'Đắk Nông'],
-                [/\bviệt nam\b/gi, 'Việt Nam']
+                [/(?<![A-Za-zÀ-ỹ])ubnd(?![A-Za-zÀ-ỹ])/gi, 'UBND'],
+                [/(?<![A-Za-zÀ-ỹ])hđnd(?![A-Za-zÀ-ỹ])/gi, 'HĐND'],
+                [/(?<![A-Za-zÀ-ỹ])mttq(?![A-Za-zÀ-ỹ])/gi, 'MTTQ'],
+                [/(?<![A-Za-zÀ-ỹ])cntt(?![A-Za-zÀ-ỹ])/gi, 'CNTT'],
+                [/(?<![A-Za-zÀ-ỹ])tthc(?![A-Za-zÀ-ỹ])/gi, 'TTHC'],
+                [/(?<![A-Za-zÀ-ỹ])cchc(?![A-Za-zÀ-ỹ])/gi, 'CCHC'],
+                [/(?<![A-Za-zÀ-ỹ])qđ-ubnd(?![A-Za-zÀ-ỹ])/gi, 'QĐ-UBND'],
+                [/(?<![A-Za-zÀ-ỹ])tb-ubnd(?![A-Za-zÀ-ỹ])/gi, 'TB-UBND'],
+                [/(?<![A-Za-zÀ-ỹ])nq-hđnd(?![A-Za-zÀ-ỹ])/gi, 'NQ-HĐND'],
+                [/(?<![A-Za-zÀ-ỹ])nđ-cp(?![A-Za-zÀ-ỹ])/gi, 'NĐ-CP'],
+                [/(?<![A-Za-zÀ-ỹ])đức an(?![A-Za-zÀ-ỹ])/gi, 'Đức An'],
+                [/(?<![A-Za-zÀ-ỹ])lâm đồng(?![A-Za-zÀ-ỹ])/gi, 'Lâm Đồng'],
+                [/(?<![A-Za-zÀ-ỹ])đắk nông(?![A-Za-zÀ-ỹ])/gi, 'Đắk Nông'],
+                [/(?<![A-Za-zÀ-ỹ])đắk kual(?![A-Za-zÀ-ỹ])/gi, 'Đắk Kual'],
+                [/(?<![A-Za-zÀ-ỹ])việt nam(?![A-Za-zÀ-ỹ])/gi, 'Việt Nam']
             ];
             preserveMap.forEach(([re, rep]) => { s = s.replace(re, rep); });
             return s;
@@ -1058,39 +1059,39 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
     modalOverlay.innerHTML = `
         <div class="da-modal">
             <div class="da-modal-header">
-                <div class="da-modal-title">✨ Trợ lý Đăng bài tự động — Cổng Đức An (ASP.NET)</div>
+                <div class="da-modal-title">✨ Trợ lý Đăng bài — Cổng Đức An</div>
                 <button type="button" class="da-close-btn" id="da-close-modal-btn">&times;</button>
             </div>
             <div class="da-tabs">
                 <button type="button" class="da-tab-btn active" data-tab="main">📄 Tài liệu & Đăng bài</button>
-                <button type="button" class="da-tab-btn" data-tab="settings">⚙ Cấu hình AI & Form mặc định</button>
+                <button type="button" class="da-tab-btn" data-tab="settings">⚙ Cấu hình</button>
             </div>
             <div class="da-modal-body">
                 <!-- TAB 1 -->
                 <div id="da-tab-main">
                     <div class="da-form-group" style="display: flex; gap: 10px; align-items: center;">
                         <div style="flex: 1;">
-                            <label class="da-form-label">Chuyên mục / Mẫu Prompt AI:</label>
+                            <label class="da-form-label">Mẫu Prompt AI:</label>
                             <select id="da-prompt-select" class="da-select">
                                 ${Object.entries(PROMPT_LABELS).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}
                             </select>
                         </div>
                         <div style="padding-top: 20px; display: flex; gap: 12px; align-items: center;">
-                            <label style="display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; cursor: pointer; font-weight: 600; color: #0f172a;" title="Cắt sẵn ảnh đại diện đúng chuẩn 16:9 (1200x675)">
+                            <label style="display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; cursor: pointer; font-weight: 600; color: #0f172a;" title="Cắt sẵn ảnh đại diện 16:9 (1200×675)">
                                 <input type="checkbox" id="da-chk-crop-16x9" ${gmGet('COVER_CROP_16X9', true) ? 'checked' : ''}>
                                 Cắt bìa 16:9
                             </label>
                             <label style="display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; cursor: pointer; font-weight: 600; color: #0f172a;">
                                 <input type="checkbox" id="da-chk-plus-one-day" ${isPlusOneDayForPublishDate ? 'checked' : ''}>
-                                +1 ngày (VB cấp Xã)
+                                +1 ngày (VB xã)
                             </label>
                         </div>
                     </div>
 
                     <div class="da-dropzone" id="da-dropzone">
                         <div style="font-size: 24px; margin-bottom: 4px;">📂</div>
-                        <div style="font-weight: 600; color: #1e293b;">Kéo thả hoặc bấm để chọn nhiều file PDF / Word / Ảnh</div>
-                        <div style="font-size: 12px; color: #64748b; margin-top: 2px;">Hệ thống sẽ tạo ảnh bìa từ trang 1 PDF, đọc văn bản qua Gemini AI và tự upload lên Form</div>
+                        <div style="font-weight: 600; color: #1e293b;">Kéo thả hoặc bấm để chọn PDF / Word / Ảnh</div>
+                        <div style="font-size: 12px; color: #64748b; margin-top: 2px;">Tự động tạo ảnh bìa, phân tích AI và điền Form</div>
                         <input type="file" id="da-file-input" multiple accept=".pdf,.doc,.docx,.jpg,.jpeg,.png" style="display: none;">
                     </div>
 
@@ -1112,7 +1113,7 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
                         <div id="da-preview-info" style="font-size: 12px; color: #334155; font-weight: 600;"></div>
                     </div>
 
-                    <button type="button" class="da-btn-primary" id="da-start-process-btn">🚀 Bắt đầu Phân tích AI, Upload & Điền vào Form</button>
+                    <button type="button" class="da-btn-primary" id="da-start-process-btn">🚀 Phân tích AI & Điền Form</button>
                     <div class="da-progress-wrap" id="da-progress-wrap">
                         <div class="da-progress-head">
                             <span id="da-progress-label">Đang xử lý...</span>
@@ -1122,61 +1123,61 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
                             <div class="da-progress-fill" id="da-progress-fill"></div>
                         </div>
                     </div>
-                    <div class="da-status-box" id="da-status-box">Sẵn sàng. Hãy chọn tệp tin để bắt đầu.</div>
+                    <div class="da-status-box" id="da-status-box">Sẵn sàng. Hãy chọn tệp để bắt đầu.</div>
                 </div>
 
                 <!-- TAB 2 -->
                 <div id="da-tab-settings" style="display: none;">
                     <div class="da-form-group">
-                        <label class="da-form-label">Kho Gemini API Keys (mỗi key 1 dòng hoặc cách nhau bằng dấu phẩy):</label>
+                        <label class="da-form-label">Gemini API Keys (mỗi key 1 dòng):</label>
                         <textarea id="da-api-keys-input" class="da-textarea" rows="3" placeholder="AIzaSy..."></textarea>
                     </div>
                     <div class="da-form-group" style="display: flex; gap: 12px;">
                         <div style="flex: 1;">
-                            <label class="da-form-label">Model AI ưu tiên:</label>
+                            <label class="da-form-label">Model AI:</label>
                             <select id="da-model-select" class="da-select">
-                                <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite (Nhanh & chuẩn)</option>
+                                <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite</option>
                                 <option value="gemini-2.5-flash">gemini-2.5-flash</option>
                                 <option value="gemini-2.5-pro">gemini-2.5-pro</option>
                             </select>
                         </div>
                         <div style="flex: 1;">
-                            <label class="da-form-label">Chất lượng ảnh bìa PDF:</label>
+                            <label class="da-form-label">Chất lượng ảnh bìa:</label>
                             <select id="da-cover-quality-select" class="da-select">
-                                <option value="fast">Nhanh & nhẹ (scale 1.25)</option>
-                                <option value="high">Nét cao (scale 2.0)</option>
+                                <option value="fast">Nhanh & nhẹ</option>
+                                <option value="high">Nét cao</option>
                             </select>
                         </div>
                     </div>
 
                     <div class="da-form-group" style="padding: 10px 12px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px;">
-                        <label class="da-form-label" style="margin-bottom: 6px;">Tùy chọn tự động tick trên Form mới:</label>
+                        <label class="da-form-label" style="margin-bottom: 6px;">Tùy chọn Form:</label>
                         <div style="display: flex; gap: 14px; flex-wrap: wrap; font-size: 12.5px; margin-bottom: 8px;">
                             <label style="cursor: pointer;"><input type="checkbox" id="da-opt-isnew"> Tin mới</label>
                             <label style="cursor: pointer;"><input type="checkbox" id="da-opt-ishot"> Tin nổi bật</label>
                             <label style="cursor: pointer;"><input type="checkbox" id="da-opt-approved"> Duyệt hiển thị</label>
-                            <label style="cursor: pointer;"><input type="checkbox" id="da-opt-auto-avatar"> Tự lấy ảnh từ chi tiết (nếu không upload bìa)</label>
+                            <label style="cursor: pointer;"><input type="checkbox" id="da-opt-auto-avatar"> Tự lấy ảnh từ chi tiết</label>
                         </div>
                         <div style="display: flex; gap: 10px; margin-bottom: 8px;">
                             <div style="flex: 1;">
-                                <label class="da-form-label">Loại tin tức mặc định (* bắt buộc):</label>
+                                <label class="da-form-label">Loại tin tức mặc định:</label>
                                 <select id="da-opt-loaitt" class="da-select">
-                                    <option value="2">Bài viết (Mặc định)</option>
+                                    <option value="2">Bài viết</option>
                                     <option value="1">Tin</option>
                                 </select>
                             </div>
                         </div>
-                        <label class="da-form-label">Chuyên mục tự động tick theo tên (ngăn cách dấu phẩy, VD: Thông báo của UBND, Tin hoạt động của Xã):</label>
+                        <label class="da-form-label">Chuyên mục tự động chọn:</label>
                         <input type="text" id="da-default-categories-input" class="da-input" placeholder="VD: Tin hoạt động của Xã, Thông báo của UBND">
                     </div>
 
                     <div class="da-form-group">
-                        <label class="da-form-label">Tùy chỉnh Prompt cho mẫu đang chọn (<span id="da-editing-prompt-label" class="da-badge-info">default</span>):</label>
+                        <label class="da-form-label">Prompt (<span id="da-editing-prompt-label" class="da-badge-info">default</span>):</label>
                         <textarea id="da-custom-prompt-input" class="da-textarea" rows="5"></textarea>
                     </div>
                     <div style="display: flex; gap: 8px;">
-                        <button type="button" class="da-btn-primary" id="da-save-settings-btn" style="flex: 2;">💾 Lưu toàn bộ cấu hình</button>
-                        <button type="button" id="da-reset-prompt-btn" style="flex: 1; border: 1px solid #cbd5e1; border-radius: 8px; background: #f1f5f9; cursor: pointer; font-weight: 600;">↺ Khôi phục Prompt gốc</button>
+                        <button type="button" class="da-btn-primary" id="da-save-settings-btn" style="flex: 2;">💾 Lưu cấu hình</button>
+                        <button type="button" id="da-reset-prompt-btn" style="flex: 1; border: 1px solid #cbd5e1; border-radius: 8px; background: #f1f5f9; cursor: pointer; font-weight: 600;">↺ Khôi phục gốc</button>
                     </div>
                 </div>
             </div>
@@ -1362,6 +1363,44 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
             addFiles(dt.files);
             logStatus(`Đã thêm ${dt.files.length} tệp từ thao tác kéo thả.`, 'success');
         }
+    }
+
+    const openModalBtn = document.getElementById('da-open-modal-btn');
+    const origOpenBtnText = openModalBtn ? openModalBtn.textContent : '✨ Tạo bài viết AI';
+    if (openModalBtn) {
+        [wrapper, openModalBtn].forEach(el => {
+            el.addEventListener('dragenter', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                openModalBtn.style.transform = 'scale(1.08)';
+                openModalBtn.textContent = '📥 Thả file vào đây!';
+            });
+            el.addEventListener('dragover', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+                openModalBtn.style.transform = 'scale(1.08)';
+            });
+            el.addEventListener('dragleave', (e) => {
+                if (e.target === el) {
+                    openModalBtn.style.transform = '';
+                    openModalBtn.textContent = origOpenBtnText;
+                }
+            });
+            el.addEventListener('drop', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                openModalBtn.style.transform = '';
+                openModalBtn.textContent = origOpenBtnText;
+                const dt = e.dataTransfer;
+                if (dt && dt.files && dt.files.length > 0) {
+                    loadSettingsToUI();
+                    modalOverlay.classList.add('show');
+                    addFiles(dt.files);
+                    logStatus(`Đã nhận ${dt.files.length} tệp kéo thả vào nút nổi.`, 'success');
+                }
+            });
+        });
     }
 
     [dropzone, modalOverlay].forEach(target => {
@@ -1735,7 +1774,7 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
             logStatus('Lỗi: ' + (err.message || err), 'error');
         } finally {
             startProcessBtn.disabled = false;
-            startProcessBtn.textContent = '🚀 Bắt đầu Phân tích AI, Upload & Điền vào Form';
+            startProcessBtn.textContent = '🚀 Phân tích AI & Điền Form';
         }
     };
 })();
