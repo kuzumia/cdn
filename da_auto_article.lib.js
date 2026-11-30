@@ -1,11 +1,11 @@
 // ==UserScript==
-// @name         iOffice & Portal Lam Dong - Tự động tạo bài viết từ tài liệu PDF/Word
+// @name         Portal Duc An (ASP.NET) - Tự động tạo bài viết từ tài liệu PDF/Word
 // @namespace    http://tampermonkey.net/
-// @version      3.4
-// @description  Hỗ trợ chọn nhiều file, tự động tải lên máy chủ Media Lâm Đồng, tạo thư mục ngày DD-MM-YYYY, lấy link thật gán CKEditor và Avatar, phân tích Gemini 3.1 Flash-Lite & 2.5 Flash.
+// @version      1.0.0
+// @description  Chuyển đổi cho cổng thông tin điện tử mới (ducan.lamdong.gov.vn/admin/Main.aspx): kéo thả PDF/Word, render ảnh bìa, phân tích Gemini AI, tự động upload qua form Telerik & điền toàn bộ trường bài viết.
 // @author       DA Assistant
-// @match        https://*.lamdong.gov.vn/admin/*
 // @match        https://ducan.lamdong.gov.vn/admin/*
+// @match        https://*.lamdong.gov.vn/admin/Main.aspx*
 // @grant        unsafeWindow
 // @grant        GM_setValue
 // @grant        GM_getValue
@@ -19,281 +19,85 @@
 (function () {
     'use strict';
 
-    if (window.__DA_AUTO_ARTICLE_INITIALIZED__) return;
-    window.__DA_AUTO_ARTICLE_INITIALIZED__ = true;
+    // Chỉ chạy ở cửa sổ cha (Main.aspx), tránh chạy trùng lặp trong các iframe con
+    if (window.top !== window.self) return;
+    if (window.__DUCAN_AUTO_ARTICLE_INITIALIZED__) return;
+    window.__DUCAN_AUTO_ARTICLE_INITIALIZED__ = true;
 
     const pageWin = (typeof unsafeWindow !== 'undefined' ? unsafeWindow : window);
 
     // ==========================================
-    // CẤU HÌNH BẬT / TẮT (NGƯỜI DÙNG CHỈNH SỬA TẠI ĐÂY)
+    // 0. CẤU HÌNH BẬT / TẮT & ĐỒNG BỘ STORAGE
     // ==========================================
-    // Biến bật/tắt tự động điền Ngày đăng (+1 ngày cho văn bản cấp Xã):
-    // - true : BẬT - Tự động tính toán & điền Ngày đăng (+1 ngày so với ngày văn bản xã) (mặc định)
-    // - false: TẮT - Không điều chỉnh hay chỉnh sửa input Ngày đăng, để nguyên theo mặc định của Web
-    const CODE_CONFIG_PLUS_ONE_DAY = true; // Đổi true hoặc false tại đây
+    const CODE_CONFIG_PLUS_ONE_DAY = true;
     let isPlusOneDayForPublishDate = CODE_CONFIG_PLUS_ONE_DAY;
 
-    if (typeof GM_getValue !== 'undefined' && typeof GM_setValue !== 'undefined') {
-        const lastCodeVal = GM_getValue('CODE_CONFIG_PLUS_ONE_DAY_LAST', null);
-        if (lastCodeVal !== CODE_CONFIG_PLUS_ONE_DAY) {
-            isPlusOneDayForPublishDate = CODE_CONFIG_PLUS_ONE_DAY;
-            GM_setValue('CODE_CONFIG_PLUS_ONE_DAY_LAST', CODE_CONFIG_PLUS_ONE_DAY);
-            GM_setValue('IS_PLUS_ONE_DAY_FOR_PUBLISH_DATE', CODE_CONFIG_PLUS_ONE_DAY);
-        } else {
-            const savedToggle = GM_getValue('IS_PLUS_ONE_DAY_FOR_PUBLISH_DATE', null);
-            if (savedToggle !== null) isPlusOneDayForPublishDate = Boolean(savedToggle);
+    function gmGet(key, defVal) {
+        try {
+            if (typeof GM_getValue !== 'undefined') return GM_getValue(key, defVal);
+            const raw = localStorage.getItem('DUCAN_AA_' + key);
+            return raw !== null ? JSON.parse(raw) : defVal;
+        } catch (e) {
+            return defVal;
         }
     }
 
-    // ==========================================
-    // 0. BỘ BẮT VÀ ĐỒNG BỘ HEADERS & PAYLOAD XÁC THỰC TỰ ĐỘNG
-    // ==========================================
-    let currentUploadedAvatarUrl = '';
-    let currentEditorContentHtml = '';
-    let currentArticleTitleText = '';
-    let currentArticleTypeId = '';
-    let currentArticleTypeName = '';
-    let currentPublishDateStr = '';
-    let isDateManuallyEditedByUser = false;
-
-    const liveCmsHeaders = {
-        'unitcode': 'LDG',
-        'deviceid': 'Web;Chrome;cd3a6920-b9fc-4380-9f62-98b07f462b00',
-        'currentpublicip': '104.28.217.54'
-    };
-
-    // Hook XMLHttpRequest & Fetch trên cả Page Context (unsafeWindow) và Sandbox Window
-    const winContexts = [window];
-    if (typeof unsafeWindow !== 'undefined' && unsafeWindow !== window) {
-        winContexts.push(unsafeWindow);
+    function gmSet(key, val) {
+        try {
+            if (typeof GM_setValue !== 'undefined') {
+                GM_setValue(key, val);
+            } else {
+                localStorage.setItem('DUCAN_AA_' + key, JSON.stringify(val));
+            }
+        } catch (e) { }
     }
 
-    winContexts.forEach(w => {
-        // 0.0. Bảo vệ chống lỗi race-condition getComputedStyle, ownerNode của CKEditor 4 khi Form mở trong Angular
-        try {
-            // Lớp 1: Chặn lỗi unhandled TypeError làm crash thread của Angular/UI
-            w.addEventListener('error', function (event) {
-                if (event && event.message && (event.message.includes('ownerNode') || event.message.includes('getComputedStyle') || event.message.includes('getDirection'))) {
-                    event.preventDefault();
-                    event.stopImmediatePropagation();
-                    return true;
-                }
-            }, true);
-
-            // Lớp 2: Proxy an toàn cho Document.styleSheets tránh crash khi đọc sheet.ownerNode
-            try {
-                const docProto = w.Document ? w.Document.prototype : (w.document ? Object.getPrototypeOf(w.document) : null);
-                if (docProto) {
-                    const origStyleSheets = Object.getOwnPropertyDescriptor(docProto, 'styleSheets')?.get;
-                    if (origStyleSheets) {
-                        const dummySheet = { ownerNode: null, owningElement: null, cssRules: [], rules: [] };
-                        Object.defineProperty(docProto, 'styleSheets', {
-                            configurable: true,
-                            enumerable: true,
-                            get: function () {
-                                const list = origStyleSheets.call(this);
-                                if (!list) return list;
-                                return new Proxy(list, {
-                                    get(target, prop, receiver) {
-                                        if (prop === 'item') {
-                                            return function (idx) {
-                                                const it = target.item(idx);
-                                                return it === null ? dummySheet : it;
-                                            };
-                                        }
-                                        const val = Reflect.get(target, prop, receiver);
-                                        if (val === null && !isNaN(prop)) {
-                                            return dummySheet;
-                                        }
-                                        return val;
-                                    }
-                                });
-                            }
-                        });
-                    }
-                }
-            } catch (e) { }
-
-            // Lớp 3: Monkey-patch bảo vệ trực tiếp CKEditor 4
-            const patchCk = (ck) => {
-                if (!ck) return;
-                if (ck.dom && ck.dom.element && ck.dom.element.prototype && !ck.dom.element.prototype._daPatched) {
-                    ck.dom.element.prototype._daPatched = true;
-
-                    const origGetComputedStyle = ck.dom.element.prototype.getComputedStyle;
-                    if (origGetComputedStyle) {
-                        ck.dom.element.prototype.getComputedStyle = function (propertyName) {
-                            try {
-                                const win = this.getWindow();
-                                if (win && win.$ && win.$.getComputedStyle) {
-                                    return origGetComputedStyle.apply(this, arguments);
-                                }
-                            } catch (e) { }
-                            return '';
-                        };
-                    }
-
-                    const origGetDirection = ck.dom.element.prototype.getDirection;
-                    if (origGetDirection) {
-                        ck.dom.element.prototype.getDirection = function () {
-                            try {
-                                return origGetDirection.apply(this, arguments);
-                            } catch (e) {
-                                return 'ltr';
-                            }
-                        };
-                    }
-                }
-
-                if (ck.skin && ck.skin.setup && !ck.skin._daPatched) {
-                    ck.skin._daPatched = true;
-                    const origSkinSetup = ck.skin.setup;
-                    ck.skin.setup = function () {
-                        try {
-                            return origSkinSetup.apply(this, arguments);
-                        } catch (e) {
-                            return '';
-                        }
-                    };
-                }
-            };
-
-            if (w.CKEDITOR) {
-                patchCk(w.CKEDITOR);
-            }
-
-            let currentCK = w.CKEDITOR;
-            try {
-                Object.defineProperty(w, 'CKEDITOR', {
-                    configurable: true,
-                    enumerable: true,
-                    get: () => currentCK,
-                    set: (val) => {
-                        currentCK = val;
-                        try { patchCk(val); } catch (e) { }
-                    }
-                });
-            } catch (e) { }
-        } catch (e) { }
-
-        try {
-            function captureArticleTypeFromResult(result) {
-                if (result && Array.isArray(result) && result.length > 0) {
-                    currentArticleTypeId = result[0].Id;
-                    currentArticleTypeName = result[0].Name;
-                }
-            }
-
-            function enrichArticlePayload(parsed) {
-                if (!parsed || typeof parsed !== 'object') return parsed;
-                if (currentUploadedAvatarUrl) {
-                    if (!parsed.ImageUrl) parsed.ImageUrl = currentUploadedAvatarUrl;
-                    if (!parsed.Avatar) parsed.Avatar = currentUploadedAvatarUrl;
-                    if (!parsed.Image) parsed.Image = currentUploadedAvatarUrl;
-                }
-                if (currentEditorContentHtml && (!parsed.Content || parsed.Content.trim() === '')) {
-                    parsed.Content = currentEditorContentHtml;
-                }
-                if (currentArticleTitleText && (!parsed.Title || parsed.Title.trim() === '')) {
-                    parsed.Title = currentArticleTitleText;
-                }
-                if (currentArticleTitleText && (!parsed.Alias || parsed.Alias.trim() === '')) {
-                    parsed.Alias = generateSlug(currentArticleTitleText);
-                }
-                if (currentArticleTypeId && (!parsed.NewTypeId || parsed.NewTypeId === '')) {
-                    parsed.NewTypeId = currentArticleTypeId;
-                }
-                if (currentPublishDateStr) {
-                    parsed.StrCreateDate = currentPublishDateStr;
-                }
-                if (!parsed.Code) {
-                    const rKey = getCurrentRouteKey();
-                    if (rKey && rKey !== 'default') parsed.Code = rKey;
-                }
-                return parsed;
-            }
-
-            function tryEnrichJsonBody(bodyStr) {
-                if (!bodyStr || typeof bodyStr !== 'string') return bodyStr;
-                if (!bodyStr.includes('"Title"') && !bodyStr.includes('"Content"') && !bodyStr.includes('"title"') && !bodyStr.includes('"content"') && !bodyStr.includes('"ImageUrl"') && !bodyStr.includes('"imageUrl"') && !bodyStr.includes('"NewTypeId"') && !bodyStr.includes('"newTypeId"')) {
-                    return bodyStr;
-                }
-                try {
-                    const parsed = JSON.parse(bodyStr);
-                    if (parsed && typeof parsed === 'object') {
-                        return JSON.stringify(enrichArticlePayload(parsed));
-                    }
-                } catch (e) { }
-                return bodyStr;
-            }
-
-            const origOpen = w.XMLHttpRequest.prototype.open;
-            w.XMLHttpRequest.prototype.open = function (method, url) {
-                this._daReqUrl = url;
-                return origOpen.apply(this, arguments);
-            };
-
-            const origSetRequestHeader = w.XMLHttpRequest.prototype.setRequestHeader;
-            w.XMLHttpRequest.prototype.setRequestHeader = function (header, value) {
-                if (header && value) {
-                    const lower = header.toLowerCase();
-                    if (['deviceid', 'unitcode', 'currentpublicip', 'authorization', 'token'].includes(lower)) {
-                        liveCmsHeaders[header] = value;
-                        liveCmsHeaders[lower] = value;
-                    }
-                }
-                return origSetRequestHeader.apply(this, arguments);
-            };
-
-            const origSend = w.XMLHttpRequest.prototype.send;
-            w.XMLHttpRequest.prototype.send = function (data) {
-                try {
-                    this.addEventListener('load', function () {
-                        if (this._daReqUrl && typeof this._daReqUrl === 'string' && this._daReqUrl.includes('ListLoaiTinTuc') && this.status >= 200 && this.status < 300) {
-                            try {
-                                const res = JSON.parse(this.responseText);
-                                captureArticleTypeFromResult(res && res.Result);
-                            } catch (e) { }
-                        }
-                    });
-                } catch (e) { }
-
-                data = tryEnrichJsonBody(data);
-                return origSend.call(this, data);
-            };
-
-            if (w.fetch) {
-                const origFetch = w.fetch;
-                w.fetch = async function (resource, init) {
-                    const urlStr = typeof resource === 'string' ? resource : (resource && resource.url ? resource.url : '');
-                    if (init && init.body) {
-                        init.body = tryEnrichJsonBody(init.body);
-                    }
-                    const response = await origFetch.apply(this, arguments);
-                    try {
-                        if (urlStr && urlStr.includes('ListLoaiTinTuc') && response.ok) {
-                            const clone = response.clone();
-                            clone.json().then(res => {
-                                captureArticleTypeFromResult(res && res.Result);
-                            }).catch(() => { });
-                        }
-                    } catch (e) { }
-                    return response;
-                };
-            }
-        } catch (e) { }
-    });
+    const lastCodeVal = gmGet('CODE_CONFIG_PLUS_ONE_DAY_LAST', null);
+    if (lastCodeVal !== CODE_CONFIG_PLUS_ONE_DAY) {
+        isPlusOneDayForPublishDate = CODE_CONFIG_PLUS_ONE_DAY;
+        gmSet('CODE_CONFIG_PLUS_ONE_DAY_LAST', CODE_CONFIG_PLUS_ONE_DAY);
+        gmSet('IS_PLUS_ONE_DAY_FOR_PUBLISH_DATE', CODE_CONFIG_PLUS_ONE_DAY);
+    } else {
+        const savedToggle = gmGet('IS_PLUS_ONE_DAY_FOR_PUBLISH_DATE', null);
+        if (savedToggle !== null) isPlusOneDayForPublishDate = Boolean(savedToggle);
+    }
 
     // Cấu hình PDF.js worker
-    if (window.pdfjsLib) {
+    if (typeof window.pdfjsLib !== 'undefined' && window.pdfjsLib.GlobalWorkerOptions) {
         window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
     }
 
     // ==========================================
-    // 1. CÁC PROMPT MẪU THEO URL
+    // 1. CÁC PROMPT MẪU THEO CHUYÊN MỤC
     // ==========================================
+    const PROMPT_LABELS = {
+        'default': 'Mặc định (Tự động nhận diện văn bản)',
+        'tin-hoat-dong': 'Tin hoạt động của Xã',
+        'thong-bao-ubnd': 'Thông báo của UBND',
+        'cong-bo-danh-muc-tthc': 'Công bố danh mục TTHC',
+        'cong-khai-ngan-sach': 'Công khai ngân sách',
+        'cai-cach-hanh-chinh': 'Cải cách hành chính (CCHC)'
+    };
+
     const DEFAULT_PROMPTS = {
-        // Mẫu cho chuyên mục: Công bố danh mục TTHC
+        'default': `Bạn là chuyên viên quản trị Cổng thông tin điện tử UBND xã Đức An, tỉnh Lâm Đồng.
+Nhiệm vụ: Đọc toàn bộ nội dung văn bản dưới đây (trích xuất từ file: "{filename}") và tạo bài viết đăng lên Cổng thông tin điện tử.
+
+Nội dung trích xuất:
+"""
+{extractedText}
+"""
+
+YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
+{
+  "documentCode": "Số/Ký hiệu văn bản nếu có (VD: 123/TB-UBND), để rỗng nếu không phải văn bản hành chính",
+  "documentDate": "Ngày ký ban hành văn bản (định dạng DD/MM/YYYY, VD: 30/11/2026. Lấy ngày ban hành của chính văn bản này, không lấy ngày văn bản viện dẫn)",
+  "issuerLevel": "xa nếu là văn bản của UBND/Đảng ủy/HĐND/MTTQ xã Đức An; tinh_tw nếu là văn bản của Tỉnh hoặc Trung ương",
+  "title": "Tiêu đề ngắn gọn, chuẩn văn phong hành chính / báo chí (IN HOA HOẶC VIẾT HOA ĐÚNG QUY TẮC)",
+  "summaryText": "Đoạn tóm tắt ngắn gọn 2-3 câu nêu bật nội dung chính của văn bản/bài viết.",
+  "contentHtml": "<p>Nội dung chi tiết bài viết trình bày mạch lạc bằng thẻ HTML (<p>, <strong>, <ul>, <li>, <table> nếu có số liệu). Kết thúc bằng lời kêu gọi hoặc thông báo công khai phù hợp.</p>"
+}`,
+
         'cong-bo-danh-muc-tthc': `Bạn là chuyên viên quản trị Cổng thông tin điện tử UBND xã Đức An, tỉnh Lâm Đồng.
 Nhiệm vụ: Đọc toàn bộ nội dung văn bản dưới đây (trích xuất từ file: "{filename}") và tạo bài viết cho mục "CÔNG BỐ DANH MỤC TTHC".
 
@@ -305,20 +109,17 @@ Nội dung trích xuất:
 QUY TẮC TIÊU ĐỀ BẮT BUỘC:
 Tiêu đề PHẢI theo đúng mẫu:
 "Lâm Đồng ban hành [Loại văn bản] số [Số/Ký hiệu] công bố [Trích yếu nội dung danh mục thủ tục hành chính, sửa đổi/bổ sung/bãi bỏ và lĩnh vực liên quan]"
-Ví dụ mẫu:
-- "Lâm Đồng ban hành Quyết định số 4069/QĐ-UBND công bố Danh mục thủ tục hành chính được sửa đổi, bổ sung, thay thế và bị bãi bỏ lĩnh vực đường thủy nội địa"
-- "Lâm Đồng ban hành Quyết định số 4058/QĐ-UBND công bố thủ tục hành chính mới ban hành, Danh mục thủ tục hành chính bị bãi bỏ lĩnh vực đất đai"
 
 YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
 {
   "documentCode": "Số/Ký hiệu văn bản (VD: 4069/QĐ-UBND)",
-  "documentDate": "Ngày ký ban hành văn bản (định dạng DD/MM/YYYY, VD: 06/09/2026. Lưu ý: lấy ngày ký ban hành của chính văn bản này ở cuối/phải, không lấy ngày các luật viện dẫn)",
+  "documentDate": "Ngày ký ban hành văn bản (định dạng DD/MM/YYYY)",
   "issuerLevel": "tinh_tw",
   "title": "Lâm Đồng ban hành Quyết định số... công bố...",
+  "summaryText": "Tóm tắt ngắn gọn 1-2 câu về Quyết định công bố danh mục TTHC.",
   "contentHtml": "<p>UBND tỉnh Lâm Đồng ban hành Quyết định số... về việc công bố Danh mục thủ tục hành chính...</p><table style=\\"width:100%; border-collapse:collapse; margin:15px 0;\\" border=\\"1\\">...bảng tóm tắt các thủ tục hành chính và lĩnh vực...</table><p>Ủy ban nhân dân xã Đức An thông báo công khai để các cơ quan, tổ chức, cá nhân trên địa bàn được biết và thực hiện.</p>"
-} `,
+}`,
 
-        // Mẫu cho chuyên mục: Công khai ngân sách
         'cong-khai-ngan-sach': `Bạn là chuyên viên quản trị Cổng thông tin điện tử UBND xã Đức An, tỉnh Lâm Đồng.
 Nhiệm vụ: Đọc toàn bộ nội dung văn bản dưới đây (trích xuất từ file: "{filename}") và tạo bài viết cho mục "CÔNG KHAI NGÂN SÁCH".
 
@@ -330,15 +131,15 @@ Nội dung trích xuất:
 YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
 {
   "documentCode": "Số/Ký hiệu văn bản (VD: 15/QĐ-UBND)",
-  "documentDate": "Ngày ký ban hành văn bản (định dạng DD/MM/YYYY, VD: 06/09/2026. Lưu ý: lấy ngày ký ban hành của chính văn bản này ở cuối/phải, không lấy ngày các luật viện dẫn)",
+  "documentDate": "Ngày ký ban hành văn bản (định dạng DD/MM/YYYY)",
   "issuerLevel": "xa",
-  "title": "Tiêu đề chuẩn văn phong hành chính (VD: UBND xã Đức An ban hành Quyết định số... về việc công bố công khai tình hình thực hiện dự toán ngân sách...)",
-  "contentHtml": "<p>Nội dung tóm tắt dẫn nhập...</p><table style=\\"width:100%; border-collapse:collapse; margin:15px 0;\\" border=\\"1\\">...thông tin trích yếu...</table><p>Kết luận triển khai thực hiện...</p>"
-} `,
+  "title": "UBND xã Đức An ban hành Quyết định/Thông báo về việc công khai tình hình thực hiện dự toán ngân sách...",
+  "summaryText": "Tóm tắt ngắn gọn nội dung công khai ngân sách, số liệu tổng quan.",
+  "contentHtml": "<p>Thực hiện quy định về công khai ngân sách nhà nước, UBND xã Đức An thông báo công khai...</p>"
+}`,
 
-        // Mẫu mặc định cho các mục tin tức / văn bản chỉ đạo khác
-        'default': `Bạn là chuyên viên quản trị Cổng thông tin điện tử cơ quan nhà nước (UBND xã Đức An, tỉnh Lâm Đồng).
-Nhiệm vụ: Đọc toàn bộ nội dung văn bản dưới đây (trích xuất từ file: "{filename}") và tạo nội dung bài viết tin tức / văn bản chỉ đạo điều hành.
+        'tin-hoat-dong': `Bạn là chuyên viên quản trị Cổng thông tin điện tử UBND xã Đức An, tỉnh Lâm Đồng.
+Nhiệm vụ: Đọc tài liệu dưới đây (trích xuất từ file: "{filename}") và biên tập thành bản tin chuyên mục "TIN HOẠT ĐỘNG CỦA XÃ".
 
 Nội dung trích xuất:
 """
@@ -347,2799 +148,1213 @@ Nội dung trích xuất:
 
 YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
 {
-  "documentCode": "Số/Ký hiệu văn bản (VD: 4458/UBND-VP hoặc NQ số 42)",
-  "documentDate": "Ngày ký ban hành văn bản (định dạng DD/MM/YYYY, VD: 06/09/2026. Lưu ý: lấy ngày ký ban hành của chính văn bản này ở cuối/phải, không lấy ngày các luật viện dẫn)",
-  "issuerLevel": "Cấp ban hành: 'xa' (nếu là UBND/HĐND xã Đức An hoặc cơ quan cấp xã) hoặc 'tinh_tw' (nếu là UBND tỉnh Lâm Đồng, Sở, Bộ, Trung ương)",
-  "title": "Tiêu đề bài viết trang trọng, đúng trích yếu văn bản",
-  "contentHtml": "<p>Tóm tắt toàn bộ nội dung văn bản và chỉ đạo triển khai thực hiện...</p>"
-} `
+  "documentCode": "Số/Ký hiệu nếu có",
+  "documentDate": "Ngày diễn ra sự kiện hoặc ngày văn bản (DD/MM/YYYY)",
+  "issuerLevel": "xa",
+  "title": "Tiêu đề tin tức súc tích, thu hút, chuẩn mực",
+  "summaryText": "Sapo (tóm tắt) 2 câu nêu thời gian, địa điểm, sự kiện chính.",
+  "contentHtml": "<p>Nội dung bài viết trình bày theo bố cục tin tức rõ ràng, khách quan.</p>"
+}`,
+
+        'thong-bao-ubnd': `Bạn là chuyên viên quản trị Cổng thông tin điện tử UBND xã Đức An, tỉnh Lâm Đồng.
+Nhiệm vụ: Đọc văn bản dưới đây (trích xuất từ file: "{filename}") và soạn bài đăng mục "THÔNG BÁO CỦA UBND".
+
+Nội dung trích xuất:
+"""
+{extractedText}
+"""
+
+YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
+{
+  "documentCode": "Số/Ký hiệu văn bản",
+  "documentDate": "Ngày ban hành văn bản (DD/MM/YYYY)",
+  "issuerLevel": "xa",
+  "title": "UBND xã Đức An thông báo về việc...",
+  "summaryText": "Tóm tắt ngắn gọn đối tượng, thời gian và nội dung thông báo.",
+  "contentHtml": "<p>Ủy ban nhân dân xã Đức An thông báo đến các cơ quan, đơn vị, thôn và nhân dân trên địa bàn...</p>"
+}`,
+
+        'cai-cach-hanh-chinh': `Bạn là chuyên viên quản trị Cổng thông tin điện tử UBND xã Đức An, tỉnh Lâm Đồng.
+Nhiệm vụ: Đọc tài liệu dưới đây (trích xuất từ file: "{filename}") và biên tập bài viết chuyên mục "CẢI CÁCH HÀNH CHÍNH".
+
+Nội dung trích xuất:
+"""
+{extractedText}
+"""
+
+YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
+{
+  "documentCode": "Số/Ký hiệu văn bản nếu có",
+  "documentDate": "Ngày văn bản (DD/MM/YYYY)",
+  "issuerLevel": "xa",
+  "title": "Tiêu đề nêu bật nội dung cải cách hành chính / chuyển đổi số của xã Đức An",
+  "summaryText": "Tóm tắt ngắn gọn 2 câu về mục tiêu và kết quả cải cách hành chính.",
+  "contentHtml": "<p>Nội dung chi tiết bài viết CCHC trình bày rõ ràng, khoa học.</p>"
+}`
     };
-
-    function getCurrentRouteKey() {
-        const hash = (window.location.hash || window.location.pathname || '').split('?')[0];
-        const clean = hash.replace(/^[#/]+|[#/]+$/g, '');
-        if (clean.includes('cong-bo-danh-muc-tthc')) return 'cong-bo-danh-muc-tthc';
-        if (clean.includes('cong-khai-ngan-sach')) return 'cong-khai-ngan-sach';
-        const parts = clean.split('/');
-        const lastSlug = parts[parts.length - 1] || 'default';
-        return lastSlug;
-    }
-
-    async function fetchArticleTypesForCurrentCategory(categorySlug) {
-        const slug = categorySlug || getCurrentRouteKey();
-        if (!slug || slug === 'default') return [];
-        const origin = window.location.origin;
-        const authHeaders = getCmsAuthHeaders();
-
-        return new Promise((resolve) => {
-            const xhr = new XMLHttpRequest();
-            xhr.open('POST', `${origin}/api/News/ListLoaiTinTuc`);
-            xhr.setRequestHeader('Content-Type', 'application/json');
-            for (const h in authHeaders) xhr.setRequestHeader(h, authHeaders[h]);
-            xhr.withCredentials = true;
-
-            xhr.onload = () => {
-                if (xhr.status >= 200 && xhr.status < 300) {
-                    try {
-                        const res = JSON.parse(xhr.responseText);
-                        if (res && res.Result && Array.isArray(res.Result) && res.Result.length > 0) {
-                            currentArticleTypeId = res.Result[0].Id;
-                            currentArticleTypeName = res.Result[0].Name;
-                            resolve(res.Result);
-                            return;
-                        }
-                    } catch (e) { }
-                }
-                resolve([]);
-            };
-            xhr.onerror = () => resolve([]);
-            xhr.send(JSON.stringify({ Code: "NewsType", Value: slug }));
-        });
-    }
-
-    function getPromptForCurrentUrl() {
-        const routeKey = getCurrentRouteKey();
-        const customPrompts = GM_getValue('CUSTOM_PROMPTS', {});
-        if (customPrompts[routeKey]) return customPrompts[routeKey];
-        if (customPrompts['default']) return customPrompts['default'];
-        if (DEFAULT_PROMPTS[routeKey]) return DEFAULT_PROMPTS[routeKey];
-        return DEFAULT_PROMPTS['default'];
-    }
-
-    function savePromptForCurrentUrl(promptText) {
-        const routeKey = getCurrentRouteKey();
-        const customPrompts = GM_getValue('CUSTOM_PROMPTS', {});
-        customPrompts[routeKey] = promptText;
-        GM_setValue('CUSTOM_PROMPTS', customPrompts);
-    }
-
-    function getTodayFormatted() {
-        const today = new Date();
-        const dd = String(today.getDate()).padStart(2, '0');
-        const mm = String(today.getMonth() + 1).padStart(2, '0');
-        const yyyy = today.getFullYear();
-        return `${dd}-${mm}-${yyyy}`;
-    }
 
     // ==========================================
     // 2. CSS GIAO DIỆN HIỆN ĐẠI
     // ==========================================
-    GM_addStyle(`
+    const CSS_TEXT = `
         .da-auto-wrapper {
             position: fixed;
-            top: 8px;
-            left: 65px;
-            z-index: 999999;
-            font-family: 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+            bottom: 20px;
+            right: 20px;
+            z-index: 999990;
+            font-family: 'Segoe UI', Roboto, Arial, sans-serif;
         }
-        .da-float-btn {
+        .da-floating-btn {
             background: linear-gradient(135deg, #0078d4, #005a9e);
-            color: #fff;
-            padding: 6px 15px;
-            border-radius: 20px;
-            font-size: 13px;
+            color: #ffffff;
+            border: none;
+            border-radius: 50px;
+            padding: 11px 20px;
+            font-size: 13.5px;
             font-weight: 600;
-            box-shadow: 0 2px 10px rgba(0, 120, 212, 0.4);
             cursor: pointer;
+            box-shadow: 0 4px 14px rgba(0, 120, 212, 0.45);
             display: flex;
             align-items: center;
-            gap: 6px;
-            transition: all 0.25s ease;
-            border: 1px solid rgba(255,255,255,0.35);
+            gap: 8px;
+            transition: transform 0.2s ease, box-shadow 0.2s ease;
         }
-        .da-float-btn:hover {
-            transform: translateY(-1px);
-            box-shadow: 0 4px 15px rgba(0, 120, 212, 0.7);
-            background: linear-gradient(135deg, #1084d8, #004c87);
+        .da-floating-btn:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 6px 20px rgba(0, 120, 212, 0.6);
         }
-        .da-modal-box {
-            display: none;
+        .da-modal-overlay {
             position: fixed;
-            top: 50%;
-            left: 50%;
-            transform: translate(-50%, -50%);
-            width: 860px;
+            inset: 0;
+            background: rgba(15, 23, 42, 0.55);
+            backdrop-filter: blur(3px);
+            z-index: 999999;
+            display: none;
+            justify-content: center;
+            align-items: center;
+        }
+        .da-modal-overlay.show {
+            display: flex;
+        }
+        .da-modal {
+            background: #ffffff;
+            width: 720px;
             max-width: 95vw;
             max-height: 92vh;
-            overflow-y: auto;
-            background: #ffffff;
-            border-radius: 14px;
-            box-shadow: 0 15px 40px rgba(0,0,0,0.3);
-            z-index: 1000000;
-            padding: 22px 24px;
-            border: 1px solid #e0e0e0;
-            animation: daFadeIn 0.2s ease-out;
-            box-sizing: border-box;
-            font-family: 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
-        }
-        @keyframes daFadeIn {
-            from { opacity: 0; transform: translate(-50%, -47%); }
-            to { opacity: 1; transform: translate(-50%, -50%); }
-        }
-        .da-backdrop {
-            display: none;
-            position: fixed;
-            top: 0; left: 0; right: 0; bottom: 0;
-            background: rgba(0,0,0,0.5);
-            backdrop-filter: blur(2px);
-            z-index: 999999;
-        }
-        .da-dropzone {
-            border: 2px dashed #0078d4;
-            border-radius: 10px;
-            padding: 20px 15px;
-            text-align: center;
-            background: #f4f9ff;
-            cursor: pointer;
-            transition: all 0.2s;
-            margin-top: 12px;
-        }
-        .da-dropzone.dragover {
-            background: #e1effe;
-            border-color: #005a9e;
-            transform: scale(1.01);
-        }
-        .da-file-table {
-            width: 100%;
-            border-collapse: collapse;
-            margin-top: 15px;
-            font-size: 13px;
-            background: #fff;
-            border: 1px solid #e2e8f0;
-            border-radius: 8px;
+            border-radius: 12px;
+            box-shadow: 0 20px 50px rgba(0, 0, 0, 0.3);
+            display: flex;
+            flex-direction: column;
             overflow: hidden;
+            animation: daModalFadeIn 0.2s ease;
         }
-        .da-file-table th {
-            background: #f8fafc;
-            padding: 8px 10px;
-            text-align: left;
-            font-weight: 600;
-            color: #475569;
-            border-bottom: 1px solid #e2e8f0;
+        @keyframes daModalFadeIn {
+            from { opacity: 0; transform: scale(0.96); }
+            to { opacity: 1; transform: scale(1); }
         }
-        .da-file-table td {
-            padding: 8px 10px;
-            border-bottom: 1px solid #f1f5f9;
-            color: #334155;
-            vertical-align: middle;
+        .da-modal-header {
+            padding: 14px 20px;
+            background: linear-gradient(135deg, #0f172a, #1e293b);
+            color: #ffffff;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
         }
-        .da-file-table tr:last-child td {
-            border-bottom: none;
-        }
-        .da-status-log {
-            margin-top: 15px;
-            max-height: 120px;
-            overflow-y: auto;
-            font-size: 12.5px;
-            line-height: 1.6;
-            color: #333;
-            background: #f8f9fa;
-            border-radius: 6px;
-            padding: 10px;
-            border: 1px solid #eaedf1;
-        }
-        .da-log-item {
+        .da-modal-title {
+            font-size: 15.5px;
+            font-weight: 700;
             display: flex;
             align-items: center;
-            gap: 6px;
+            gap: 8px;
         }
-        .da-log-success { color: #107c41; font-weight: 500; }
-        .da-log-info { color: #0078d4; }
-        .da-log-error { color: #d83b01; font-weight: 500; }
-        .da-btn-group {
-            display: flex;
-            justify-content: flex-end;
-            gap: 10px;
-            margin-top: 15px;
-        }
-        .da-btn {
-            padding: 8px 16px;
-            border-radius: 6px;
-            font-size: 13px;
-            font-weight: 600;
-            cursor: pointer;
+        .da-close-btn {
+            background: transparent;
             border: none;
-            transition: all 0.2s;
-            display: inline-flex;
-            align-items: center;
-            gap: 6px;
+            color: #94a3b8;
+            font-size: 22px;
+            cursor: pointer;
+            line-height: 1;
         }
-        .da-btn-default { background: #f3f3f3; color: #333; }
-        .da-btn-default:hover { background: #e5e5e5; }
-        .da-btn-primary { background: #0078d4; color: #fff; }
-        .da-btn-primary:hover { background: #005a9e; }
-        .da-btn-success { background: #107c41; color: #fff; }
-        .da-btn-success:hover { background: #0b5a2f; }
-        .da-btn-danger { background: #fee2e2; color: #dc2626; padding: 4px 8px; font-size: 11px; }
-        .da-btn-danger:hover { background: #fecaca; }
-        .da-preview-container {
-            display: flex;
-            gap: 15px;
-            margin-top: 12px;
-            align-items: center;
-            background: #f0fdf4;
-            padding: 10px 14px;
-            border-radius: 8px;
-            border: 1px solid #bbf7d0;
-        }
-        .da-preview-img {
-            width: 75px;
-            height: 105px;
-            object-fit: cover;
-            border-radius: 4px;
-            border: 1px solid #ccc;
-            box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+        .da-close-btn:hover {
+            color: #ffffff;
         }
         .da-tabs {
             display: flex;
-            gap: 8px;
-            border-bottom: 2px solid #e0e0e0;
-            margin-top: 8px;
-            margin-bottom: 12px;
-            overflow-x: auto;
+            background: #f1f5f9;
+            border-bottom: 1px solid #cbd5e1;
+            padding: 0 16px;
         }
         .da-tab-btn {
-            padding: 8px 12px;
-            cursor: pointer;
-            font-size: 12.5px;
-            font-weight: 600;
+            padding: 10px 16px;
             border: none;
-            background: none;
-            color: #666;
+            background: transparent;
+            font-size: 13px;
+            font-weight: 600;
+            color: #64748b;
+            cursor: pointer;
             border-bottom: 2px solid transparent;
-            margin-bottom: -2px;
-            white-space: nowrap;
-            display: inline-flex;
-            align-items: center;
-            gap: 4px;
         }
         .da-tab-btn.active {
             color: #0078d4;
             border-bottom-color: #0078d4;
+            background: #ffffff;
         }
-        .da-prompt-textarea {
+        .da-modal-body {
+            padding: 16px 20px;
+            overflow-y: auto;
+            flex: 1;
+        }
+        .da-dropzone {
+            border: 2px dashed #94a3b8;
+            border-radius: 10px;
+            padding: 20px;
+            text-align: center;
+            background: #f8fafc;
+            cursor: pointer;
+            transition: all 0.2s ease;
+            margin-bottom: 12px;
+        }
+        .da-dropzone:hover, .da-dropzone.dragover {
+            border-color: #0078d4;
+            background: #eff6ff;
+        }
+        .da-file-list {
             width: 100%;
-            height: 180px;
+            border-collapse: collapse;
+            font-size: 12.5px;
+            margin-bottom: 12px;
+        }
+        .da-file-list th, .da-file-list td {
+            border: 1px solid #e2e8f0;
+            padding: 6px 8px;
+            text-align: left;
+        }
+        .da-file-list th {
+            background: #f1f5f9;
+            color: #334155;
+            font-weight: 600;
+        }
+        .da-btn-primary {
+            background: linear-gradient(135deg, #0078d4, #005a9e);
+            color: #ffffff;
+            border: none;
+            border-radius: 8px;
+            padding: 10px 18px;
+            font-size: 13.5px;
+            font-weight: 600;
+            cursor: pointer;
+            width: 100%;
+            transition: opacity 0.15s;
+        }
+        .da-btn-primary:disabled {
+            opacity: 0.6;
+            cursor: not-allowed;
+        }
+        .da-status-box {
+            margin-top: 12px;
+            padding: 10px 12px;
+            border-radius: 8px;
+            font-size: 12.5px;
+            max-height: 150px;
+            overflow-y: auto;
+            background: #f8fafc;
+            border: 1px solid #e2e8f0;
+            line-height: 1.5;
+        }
+        .da-form-group {
+            margin-bottom: 12px;
+        }
+        .da-form-label {
+            display: block;
+            font-size: 12.5px;
+            font-weight: 600;
+            color: #334155;
+            margin-bottom: 4px;
+        }
+        .da-input, .da-select, .da-textarea {
+            width: 100%;
+            padding: 8px 10px;
+            border: 1px solid #cbd5e1;
+            border-radius: 6px;
+            font-size: 13px;
+            box-sizing: border-box;
+            font-family: inherit;
+        }
+        .da-textarea {
             font-family: Consolas, monospace;
             font-size: 12px;
-            padding: 10px;
-            border: 1px solid #ccc;
-            border-radius: 6px;
-            box-sizing: border-box;
             resize: vertical;
         }
-    `);
-
-    // ==========================================
-    // 3. KHỞI TẠO DOM GIAO DIỆN
-    // ==========================================
-    const container = document.createElement('div');
-    container.className = 'da-auto-wrapper';
-    container.style.display = 'none'; // Mặc định ẩn, chỉ hiển thị khi đã đăng nhập vào quản lý và có nút Thêm mới
-    container.innerHTML = `
-        <div class="da-float-btn" id="da-open-modal-btn">
-            <span>✨</span> Kéo thả tài liệu AI
-        </div>
-    `;
-    document.body.appendChild(container);
-
-    const modalHTML = `
-        <div class="da-backdrop" id="da-backdrop"></div>
-        <div class="da-modal-box" id="da-modal">
-            <div style="display: flex; justify-content: space-between; align-items: center;">
-                <h3 style="margin: 0; font-size: 16px; color: #0078d4; font-weight: 700;">🚀 AI Đăng Tin & Quản Lý File Tự Động</h3>
-                <span id="da-close-btn" style="cursor: pointer; font-size: 20px; color: #888;">&times;</span>
-            </div>
-
-            <div class="da-tabs">
-                <button class="da-tab-btn active" id="da-tab-upload-btn">📂 Danh sách file & Xử lý</button>
-                <button class="da-tab-btn" id="da-tab-history-btn">📜 Lịch sử văn bản (<span id="da-history-count-badge">0</span>)</button>
-                <button class="da-tab-btn" id="da-tab-prompt-btn">📝 Tùy chỉnh Prompt URL</button>
-                <button class="da-tab-btn" id="da-tab-settings-btn">⚙ Cấu hình AI</button>
-            </div>
-            
-            <!-- TAB 1: DANH SÁCH FILE & XỬ LÝ -->
-            <div id="da-tab-upload-content">
-                <div style="font-size: 12px; color: #555; background: #eef6ff; padding: 6px 10px; border-radius: 4px; display: flex; justify-content: space-between;">
-                    <span>📁 Thư mục lưu trữ: <b id="da-current-folder-badge">${getTodayFormatted()}</b> (theo Ngày đăng)</span>
-                    <span>🌐 URL Key: <b id="da-current-route-badge">${getCurrentRouteKey()}</b></span>
-                </div>
-
-                <div class="da-dropzone" id="da-dropzone">
-                    <div style="font-size: 26px; margin-bottom: 2px;">📄</div>
-                    <div style="font-size: 13.5px; font-weight: 600; color: #0078d4;">Kéo thả nhiều file PDF, Word, Excel vào đây (hoặc bấm để chọn)</div>
-                    <div style="font-size: 11.5px; color: #666; margin-top: 3px;">Có thể kéo thả nhiều lần để thêm tài liệu chính và các phụ lục</div>
-                    <input type="file" id="da-file-input" multiple accept=".pdf,.docx,.doc,.xlsx,.xls,.jpg,.png" style="display: none;" />
-                </div>
-
-                <!-- CẢNH BÁO TRÙNG LẶP VĂN BẢN -->
-                <div id="da-duplicate-alert" style="display: none; margin-top: 10px; padding: 10px 14px; background: #fffbeb; border: 1px solid #fde68a; border-left: 5px solid #f59e0b; border-radius: 6px; font-size: 12.5px; color: #92400e; line-height: 1.5;"></div>
-
-                <!-- BẢNG DANH SÁCH FILE ĐÃ CHỌN -->
-                <div id="da-file-table-container" style="display: none; margin-top: 12px;">
-                    <div style="font-size: 13px; font-weight: 600; color: #1e293b; margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center;">
-                        <span>📋 Danh sách tệp đã chọn (<span id="da-file-count">0</span>):</span>
-                        <button class="da-btn da-btn-default" id="da-add-more-btn" style="padding: 4px 10px; font-size: 11.5px;">➕ Thêm file khác</button>
-                    </div>
-                    <table class="da-file-table">
-                        <thead>
-                            <tr>
-                                <th>Tên tệp</th>
-                                <th style="text-align: center; width: 110px;" title="Gửi nội dung file này cho Gemini AI phân tích">🤖 Gửi Gemini</th>
-                                <th style="text-align: center; width: 90px;" title="Lấy trang 1 file này làm ảnh bìa đại diện">🖼️ Ảnh bìa</th>
-                                <th style="text-align: center; width: 45px;">Xóa</th>
-                            </tr>
-                        </thead>
-                        <tbody id="da-file-table-body"></tbody>
-                    </table>
-
-                    <div style="margin-top: 14px;">
-                        <button class="da-btn da-btn-success" id="da-start-process-btn" style="font-size: 13.5px; padding: 10px 20px; width: 100%; justify-content: center;">
-                            🚀 Bắt đầu Phân tích AI & Điền vào Form
-                        </button>
-                    </div>
-                </div>
-
-                <div id="da-preview-area" class="da-preview-container" style="display: none;">
-                    <img id="da-cover-preview" class="da-preview-img" alt="Ảnh bìa trang 1" />
-                    <div style="flex: 1; font-size: 13px;">
-                        <div style="font-weight: 600; color: #107c41;">✓ Đã tạo ảnh bìa từ Trang 1 PDF</div>
-                        <div id="da-preview-info" style="color: #475569; margin-top: 4px; font-size: 12px;"></div>
-                    </div>
-                </div>
-
-                <div class="da-status-log" id="da-status-log">
-                    <div class="da-log-item da-log-info">Sẵn sàng. Hãy kéo thả file vào khung phía trên.</div>
-                </div>
-            </div>
-
-            <!-- TAB 2: LỊCH SỬ SỐ HIỆU VĂN BẢN & KIỂM TRA TRÙNG -->
-            <div id="da-tab-history-content" style="display: none;">
-                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
-                    <div style="font-size: 12.5px; color: #475569; font-weight: 600;">
-                        Danh sách số hiệu văn bản đã đăng tải trên trình duyệt:
-                    </div>
-                    <button class="da-btn da-btn-default" id="da-add-history-manual-btn" style="padding: 4px 8px; font-size: 11.5px; color: #0284c7; border: 1px solid #bae6fd;">
-                        ➕ Thêm số hiệu thủ công
-                    </button>
-                </div>
-
-                <input type="text" id="da-history-search-input" placeholder="🔍 Nhập số hiệu (VD: 4458, 4069...), tên file hoặc tiêu đề để tìm nhanh..." style="width: 100%; padding: 8px 12px; border: 1px solid #cbd5e1; border-radius: 6px; box-sizing: border-box; margin-bottom: 10px; font-size: 12.5px;" />
-
-                <div style="max-height: 280px; overflow-y: auto; border: 1px solid #e2e8f0; border-radius: 6px;">
-                    <table class="da-file-table" style="margin: 0;">
-                        <thead>
-                            <tr style="position: sticky; top: 0; background: #f8fafc; z-index: 2;">
-                                <th style="width: 120px;">Số hiệu</th>
-                                <th>Tiêu đề bài viết</th>
-                                <th style="width: 130px; text-align: center;">Ngày đăng</th>
-                                <th style="width: 40px; text-align: center;">Xóa</th>
-                            </tr>
-                        </thead>
-                        <tbody id="da-history-table-body"></tbody>
-                    </table>
-                </div>
-
-                <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 10px;">
-                    <button class="da-btn da-btn-default" id="da-clear-history-btn" style="font-size: 11.5px; color: #dc2626;">
-                        🗑 Xóa toàn bộ lịch sử
-                    </button>
-                    <button class="da-btn da-btn-default" id="da-export-history-btn" style="font-size: 11.5px; color: #059669;">
-                        📥 Xuất danh sách (CSV)
-                    </button>
-                </div>
-            </div>
-
-            <!-- TAB 3: TÙY CHỈNH PROMPT -->
-            <div id="da-tab-prompt-content" style="display: none;">
-                <div style="font-size: 12px; color: #444; margin-bottom: 8px;">
-                    Prompt cho URL: <b style="color:#0078d4;" id="da-prompt-route-name">...</b>
-                    <span style="color:#888;">(Biến hỗ trợ: {filename}, {extractedText})</span>
-                </div>
-                <textarea id="da-prompt-input" class="da-prompt-textarea"></textarea>
-                <div style="display: flex; justify-content: space-between; margin-top: 10px;">
-                    <button class="da-btn da-btn-default" id="da-reset-prompt-btn">🔄 Khôi phục mặc định</button>
-                    <button class="da-btn da-btn-primary" id="da-save-prompt-btn">💾 Lưu Prompt cho URL này</button>
-                </div>
-            </div>
-
-            <!-- TAB 4: CẤU HÌNH API KEY, MODEL & HÌNH ẢNH -->
-            <div id="da-tab-settings-content" style="display: none; padding-top: 10px;">
-                <label style="font-size: 13px; font-weight: 600; display: block; margin-bottom: 6px;">Mô hình Gemini AI:</label>
-                <select id="da-gemini-model-select" style="width: 100%; padding: 8px; border: 1px solid #ccc; border-radius: 6px; box-sizing: border-box; margin-bottom: 12px; font-size: 13px;">
-                    <option value="gemini-3.1-flash-lite">Gemini 3.1 Flash-Lite (Khuyên dùng: Siêu nhanh & Tiết kiệm Quota)</option>
-                    <option value="gemini-2.5-flash">Gemini 2.5 Flash (Chuẩn API, đọc ảnh & tài liệu scan chuẩn xác)</option>
-                    <option value="gemini-3.6-flash">Gemini 3.6 Flash (Tư duy cao cấp, xử lý phức tạp)</option>
-                    <option value="gemini-2.5-pro">Gemini 2.5 Pro (Dành cho tài liệu dài chuyên sâu)</option>
-                </select>
-
-                <label style="font-size: 13px; font-weight: 600; display: block; margin-bottom: 6px;">Tối ưu Dung lượng & Tốc độ tải Ảnh bìa (Trang 1 PDF):</label>
-                <select id="da-cover-quality-select" style="width: 100%; padding: 8px; border: 1px solid #ccc; border-radius: 6px; box-sizing: border-box; margin-bottom: 12px; font-size: 13px;">
-                    <option value="fast">⚡ Siêu nhẹ (~60-90KB) - Tải trang web cực nhanh (Khuyên dùng)</option>
-                    <option value="balanced">⚖ Cân bằng (~120-180KB) - Chuẩn bài viết tin tức</option>
-                    <option value="high">🎨 Chất lượng cao (~250-350KB) - Rất sắc nét</option>
-                    <option value="max">🖼️ Gốc nét tối đa (~600KB - 1.5MB) - Không nén</option>
-                </select>
-
-                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
-                    <label style="font-size: 13px; font-weight: 600; margin: 0;">Danh sách Google Gemini API Keys (Hỗ trợ nhiều Key):</label>
-                    <span id="da-key-count-info" style="font-size: 12px; color: #107c41; font-weight: 600;">0 key (0 lượt/ngày)</span>
-                </div>
-                <textarea id="da-gemini-key-input" style="width: 100%; height: 85px; padding: 8px; border: 1px solid #ccc; border-radius: 6px; box-sizing: border-box; font-family: Consolas, monospace; font-size: 12px; resize: vertical;" placeholder="Nhập một hoặc nhiều API Key (mỗi dòng 1 key, hoặc cách nhau bởi dấu phẩy):
-AIzaSy...Key1...
-AIzaSy...Key2...
-AIzaSy...Key3..."></textarea>
-                <div style="font-size: 12px; color: #64748b; margin-top: 4px; line-height: 1.4;">
-                    💡 <i>Mẹo: Nhập nhiều key giúp tự động chuyển đổi dự phòng khi một key hết hạn mức (mỗi key +1.500 lượt/ngày). Key được lưu bảo mật trong trình duyệt.</i>
-                </div>
-                <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px 12px; margin-top: 12px;">
-                    <label style="font-size: 13px; font-weight: 600; cursor: pointer; display: flex; align-items: center; gap: 8px; margin: 0;">
-                        <input type="checkbox" id="da-plus-one-day-checkbox" style="width: 16px; height: 16px; cursor: pointer;">
-                        <span>Tự động tính & điền Ngày đăng (+1 ngày cho văn bản cấp Xã)</span>
-                    </label>
-                    <div style="font-size: 11px; color: #64748b; margin-top: 4px; padding-left: 24px;">
-                        Tắt (bỏ tick): Giữ nguyên ngày mặc định của trang Web, không can thiệp hay sửa ô Ngày đăng.
-                    </div>
-                </div>
-                <div style="text-align: right; margin-top: 12px;">
-                    <button class="da-btn da-btn-primary" id="da-save-key-btn">💾 Lưu Cấu hình Toàn diện</button>
-                </div>
-            </div>
-
-            <div class="da-btn-group" style="display: flex; justify-content: space-between; align-items: center; margin-top: 18px; border-top: 1px solid #e2e8f0; padding-top: 12px;">
-                <button class="da-btn da-btn-default" id="da-reset-all-btn" style="font-size: 13px; font-weight: 600; color: #dc2626; border: 1px solid #fca5a5; background: #fff5f5; padding: 8px 18px;" title="Xóa toàn bộ file và nhật ký để bắt đầu bài viết mới">🔄 Làm lại từ đầu</button>
-                <button class="da-btn da-btn-default" id="da-close-btn2" style="padding: 8px 20px;">Đóng</button>
-            </div>
-        </div>
-    `;
-
-    const modalContainer = document.createElement('div');
-    modalContainer.innerHTML = modalHTML;
-    document.body.appendChild(modalContainer);
-
-    // Elements
-    const modal = document.getElementById('da-modal');
-    const backdrop = document.getElementById('da-backdrop');
-    const openBtn = document.getElementById('da-open-modal-btn');
-    const closeBtn = document.getElementById('da-close-btn');
-    const closeBtn2 = document.getElementById('da-close-btn2');
-    const dropzone = document.getElementById('da-dropzone');
-    const fileInput = document.getElementById('da-file-input');
-    const statusLog = document.getElementById('da-status-log');
-    const previewArea = document.getElementById('da-preview-area');
-    const coverPreview = document.getElementById('da-cover-preview');
-    const previewInfo = document.getElementById('da-preview-info');
-    const fileTableContainer = document.getElementById('da-file-table-container');
-    const fileTableBody = document.getElementById('da-file-table-body');
-    const fileCountSpan = document.getElementById('da-file-count');
-    const addMoreBtn = document.getElementById('da-add-more-btn');
-    const startProcessBtn = document.getElementById('da-start-process-btn');
-
-    // Tabs elements
-    const tabUploadBtn = document.getElementById('da-tab-upload-btn');
-    const tabHistoryBtn = document.getElementById('da-tab-history-btn');
-    const tabPromptBtn = document.getElementById('da-tab-prompt-btn');
-    const tabSettingsBtn = document.getElementById('da-tab-settings-btn');
-    const tabUploadContent = document.getElementById('da-tab-upload-content');
-    const tabHistoryContent = document.getElementById('da-tab-history-content');
-    const tabPromptContent = document.getElementById('da-tab-prompt-content');
-    const tabSettingsContent = document.getElementById('da-tab-settings-content');
-    const promptInput = document.getElementById('da-prompt-input');
-    const promptRouteName = document.getElementById('da-prompt-route-name');
-    const savePromptBtn = document.getElementById('da-save-prompt-btn');
-    const resetPromptBtn = document.getElementById('da-reset-prompt-btn');
-    const geminiKeyInput = document.getElementById('da-gemini-key-input');
-    const geminiModelSelect = document.getElementById('da-gemini-model-select');
-    const coverQualitySelect = document.getElementById('da-cover-quality-select');
-    const plusOneDayCheckbox = document.getElementById('da-plus-one-day-checkbox');
-    const saveKeyBtn = document.getElementById('da-save-key-btn');
-    const currentRouteBadge = document.getElementById('da-current-route-badge');
-    const duplicateAlert = document.getElementById('da-duplicate-alert');
-    const historyCountBadge = document.getElementById('da-history-count-badge');
-    const historyTableBody = document.getElementById('da-history-table-body');
-    const historySearchInput = document.getElementById('da-history-search-input');
-    const addHistoryManualBtn = document.getElementById('da-add-history-manual-btn');
-    const clearHistoryBtn = document.getElementById('da-clear-history-btn');
-    const exportHistoryBtn = document.getElementById('da-export-history-btn');
-    const keyCountInfo = document.getElementById('da-key-count-info');
-
-    // ==========================================
-    // CẤU HÌNH TỐI ƯU HÓA CHẤT LƯỢNG ẢNH BÌA
-    // ==========================================
-    function getCoverQualityConfig() {
-        const mode = GM_getValue('COVER_IMAGE_QUALITY', 'fast');
-        switch (mode) {
-            case 'fast':
-                return { scale: 1.0, quality: 0.75, label: 'Siêu nhẹ (~60-90KB - Tải trang cực nhanh)' };
-            case 'balanced':
-                return { scale: 1.25, quality: 0.82, label: 'Cân bằng (~120-180KB)' };
-            case 'high':
-                return { scale: 1.5, quality: 0.88, label: 'Chất lượng cao (~250-350KB)' };
-            case 'max':
-                return { scale: 2.0, quality: 0.92, label: 'Gốc nét tối đa (~1MB)' };
-            default:
-                return { scale: 1.0, quality: 0.75, label: 'Siêu nhẹ (~60-90KB - Tải trang cực nhanh)' };
+        .da-badge-info {
+            display: inline-block;
+            padding: 2px 8px;
+            background: #e0f2fe;
+            color: #0369a1;
+            border-radius: 4px;
+            font-size: 11.5px;
+            font-weight: 600;
         }
+    `;
+
+    if (typeof GM_addStyle !== 'undefined') {
+        GM_addStyle(CSS_TEXT);
+    } else {
+        const st = document.createElement('style');
+        st.textContent = CSS_TEXT;
+        document.head.appendChild(st);
     }
 
     // ==========================================
-    // QUẢN LÝ KHO GEMINI API KEYS & FALLBACK POOL
+    // 3. QUẢN LÝ GEMINI API KEYS & CẤU HÌNH
     // ==========================================
+    function escapeHtml(str) {
+        return String(str || '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
     function getApiKeyList() {
-        const rawKeys = GM_getValue('GEMINI_API_KEYS', null);
-        if (Array.isArray(rawKeys) && rawKeys.length > 0) {
-            return rawKeys.map(k => k.trim()).filter(k => k.length > 10);
+        const raw = gmGet('GEMINI_API_KEYS', '') || gmGet('GEMINI_API_KEY', '');
+        if (!raw) return [];
+        if (Array.isArray(raw)) return raw.map(s => String(s || '').trim()).filter(Boolean);
+        return String(raw).split(/[\n,;]+/).map(s => s.trim()).filter(Boolean);
+    }
+
+    function getCoverQualityConfig() {
+        const mode = gmGet('COVER_IMAGE_QUALITY', 'fast');
+        if (mode === 'high') {
+            return { scale: 2.0, quality: 0.9, label: 'Nét cao' };
         }
-        const singleKey = GM_getValue('GEMINI_API_KEY', '');
-        if (singleKey && typeof singleKey === 'string' && singleKey.trim().length > 10) {
-            const parts = singleKey.split(/[\n,;]+/).map(k => k.trim()).filter(k => k.length > 10);
-            return parts.length > 0 ? parts : [singleKey.trim()];
-        }
-        return [];
+        return { scale: 1.25, quality: 0.78, label: 'Nhanh & nhẹ' };
     }
 
-    function saveApiKeyList(keysText) {
-        if (!keysText) {
-            GM_setValue('GEMINI_API_KEYS', []);
-            GM_setValue('GEMINI_API_KEY', '');
-            updateKeyCountInfo();
-            return [];
-        }
-        const cleanKeys = Array.from(new Set(
-            keysText.split(/[\n,;]+/).map(k => k.trim()).filter(k => k.length > 10)
-        ));
-        GM_setValue('GEMINI_API_KEYS', cleanKeys);
-        GM_setValue('GEMINI_API_KEY', cleanKeys.join('\n'));
-        updateKeyCountInfo();
-        return cleanKeys;
-    }
-
-    function updateKeyCountInfo() {
-        const keys = getApiKeyList();
-        if (keyCountInfo) {
-            const totalPerDay = keys.length * 1500;
-            keyCountInfo.textContent = `${keys.length} key (${totalPerDay.toLocaleString()} lượt/ngày)`;
-            keyCountInfo.style.color = keys.length > 0 ? '#107c41' : '#dc2626';
-        }
-    }
-    function getDocumentHistory() {
-        return GM_getValue('PUBLISHED_DOCUMENT_HISTORY', []);
-    }
-
-    function saveDocumentHistory(historyList) {
-        GM_setValue('PUBLISHED_DOCUMENT_HISTORY', historyList);
-        updateHistoryCountBadge();
-    }
-
-    function updateHistoryCountBadge() {
-        const list = getDocumentHistory();
-        if (historyCountBadge) historyCountBadge.textContent = list.length;
-    }
-
-    function extractDocumentCode(text, filename = '') {
-        const combined = `${filename || ''} ${text || ''}`;
-        const patterns = [
-            /(?:Số|số|NQ\s*số|QĐ\s*số|CV\s*số|Nghị\s*quyết\s*số|Quyết\s*định\s*số)\s*[:.]?\s*([0-9A-ZĐa-zđ\-_]+(?:\s*\/\s*[0-9A-ZĐa-zđ\-_]+)+|[0-9A-ZĐa-zđ\-_/]+)/i,
-            /([0-9]{1,5}\s*\/[0-9A-ZĐa-zđ\-_/]+)/i,
-            /([0-9]{1,5}\-[0-9A-ZĐa-zđ\-_/]+)/i,
-            /([0-9]{2,6})/i
-        ];
-        for (const pat of patterns) {
-            const m = combined.match(pat);
-            if (m && m[1] && m[1].length >= 2) {
-                return m[1].replace(/\s*\/\s*/g, '/').trim();
-            }
-        }
-        return '';
-    }
-
-    function checkDuplicateDocument(queryCode, filename = '') {
-        if (!queryCode && !filename) return null;
-        const history = getDocumentHistory();
-        const normQuery = queryCode ? queryCode.toLowerCase().replace(/[\s\-_/.]/g, '') : '';
-        const normFile = filename ? filename.toLowerCase().replace(/[\s\-_/.]/g, '') : '';
-
-        for (const item of history) {
-            const itemNormCode = (item.code || '').toLowerCase().replace(/[\s\-_/.]/g, '');
-            const itemNormFile = (item.fileName || '').toLowerCase().replace(/[\s\-_/.]/g, '');
-
-            if (normQuery && normQuery.length >= 2 && itemNormCode && (itemNormCode.includes(normQuery) || normQuery.includes(itemNormCode))) {
-                return item;
-            }
-            if (normFile && normFile.length >= 4 && itemNormFile && (itemNormFile.includes(normFile) || normFile.includes(itemNormFile))) {
-                return item;
-            }
-        }
-        return null;
-    }
-
-    function recordPublishedDocument(code, title, fileName) {
-        if (!title && !code && !fileName) return;
-        const history = getDocumentHistory();
-        const detectedCode = code || extractDocumentCode(title, fileName) || fileName;
-
-        const existingIdx = history.findIndex(it => (it.code && it.code.toLowerCase() === detectedCode.toLowerCase()) || (it.title && it.title.toLowerCase() === (title || '').toLowerCase()));
-        const record = {
-            id: Date.now().toString(),
-            code: detectedCode,
-            title: title || '',
-            fileName: fileName || '',
-            publishedAt: new Date().toLocaleString('vi-VN'),
-            category: getCurrentRouteKey()
-        };
-
-        if (existingIdx >= 0) {
-            history[existingIdx] = record;
-        } else {
-            history.unshift(record);
-        }
-        if (history.length > 500) history.pop();
-        saveDocumentHistory(history);
-        renderHistoryTab();
-    }
-
-    function renderHistoryTab(filterQuery = '') {
-        const history = getDocumentHistory();
-        updateHistoryCountBadge();
-        if (!historyTableBody) return;
-        historyTableBody.innerHTML = '';
-
-        const query = filterQuery.trim().toLowerCase();
-        const filtered = query ? history.filter(it =>
-            (it.code && it.code.toLowerCase().includes(query)) ||
-            (it.title && it.title.toLowerCase().includes(query)) ||
-            (it.fileName && it.fileName.toLowerCase().includes(query)) ||
-            (it.category && it.category.toLowerCase().includes(query))
-        ) : history;
-
-        if (filtered.length === 0) {
-            historyTableBody.innerHTML = `<tr><td colspan="4" style="text-align:center; padding: 20px; color: #888; font-style: italic;">Chưa có dữ liệu lịch sử nào${query ? ' khớp với tìm kiếm' : ''}.</td></tr>`;
-            return;
-        }
-
-        filtered.forEach((item, index) => {
-            const tr = document.createElement('tr');
-            tr.innerHTML = `
-                <td><b style="color: #0078d4; font-size: 12.5px;">${item.code || '(Chưa rõ)'}</b></td>
-                <td style="font-size: 12px; color: #334155;" title="${item.title || item.fileName}">
-                    <div style="font-weight: 500; margin-bottom: 2px;">${item.title || item.fileName}</div>
-                    <div style="font-size: 11px; color: #64748b;">Tệp: ${item.fileName || '---'} | Mục: ${item.category || '---'}</div>
-                </td>
-                <td style="text-align: center; font-size: 11.5px; color: #64748b;">${item.publishedAt || '---'}</td>
-                <td style="text-align: center;">
-                    <button class="da-btn da-btn-danger" data-id="${item.id}" style="padding: 2px 6px; font-size: 10.5px;">✕</button>
-                </td>
-            `;
-            tr.querySelector('button').onclick = () => {
-                const updated = history.filter(h => h.id !== item.id);
-                saveDocumentHistory(updated);
-                renderHistoryTab(historySearchInput ? historySearchInput.value : '');
-            };
-            historyTableBody.appendChild(tr);
-        });
-    }
-
-    // Quản lý danh sách file đã nạp vào & dữ liệu ảnh bìa
-    let stagedFiles = []; // { id, file, sendToGemini: boolean, isCover: boolean }
-    let coverImageBlob = null;
-    let coverFileName = '';
-
-    function switchTab(activeTab) {
-        [tabUploadBtn, tabHistoryBtn, tabPromptBtn, tabSettingsBtn].forEach(b => b.classList.remove('active'));
-        tabUploadContent.style.display = 'none';
-        tabHistoryContent.style.display = 'none';
-        tabPromptContent.style.display = 'none';
-        tabSettingsContent.style.display = 'none';
-
-        if (activeTab === 'upload') {
-            tabUploadBtn.classList.add('active');
-            tabUploadContent.style.display = 'block';
-            currentRouteBadge.textContent = getCurrentRouteKey();
-        } else if (activeTab === 'history') {
-            tabHistoryBtn.classList.add('active');
-            tabHistoryContent.style.display = 'block';
-            renderHistoryTab(historySearchInput ? historySearchInput.value : '');
-        } else if (activeTab === 'prompt') {
-            tabPromptBtn.classList.add('active');
-            tabPromptContent.style.display = 'block';
-            const routeKey = getCurrentRouteKey();
-            promptRouteName.textContent = routeKey;
-            promptInput.value = getPromptForCurrentUrl();
-        } else if (activeTab === 'settings') {
-            tabSettingsBtn.classList.add('active');
-            tabSettingsContent.style.display = 'block';
-            const keys = getApiKeyList();
-            geminiKeyInput.value = keys.join('\n');
-            updateKeyCountInfo();
-            let currentModel = GM_getValue('GEMINI_MODEL', 'gemini-3.1-flash-lite');
-            const deprecatedModels = ['gemini-1.5-flash', 'gemini-1.5-pro', 'gemini-2.0-flash', 'gemini-2.0-flash-lite', 'gemini-3.5-flash', 'gemini-3.7-flash'];
-            if (!currentModel || deprecatedModels.includes(currentModel)) {
-                currentModel = 'gemini-3.1-flash-lite';
-                GM_setValue('GEMINI_MODEL', currentModel);
-            }
-            geminiModelSelect.value = currentModel;
-            if (coverQualitySelect) {
-                coverQualitySelect.value = GM_getValue('COVER_IMAGE_QUALITY', 'fast');
-            }
-            if (plusOneDayCheckbox) {
-                plusOneDayCheckbox.checked = Boolean(isPlusOneDayForPublishDate);
-            }
-        }
-    }
-
-    tabUploadBtn.onclick = () => switchTab('upload');
-    tabHistoryBtn.onclick = () => switchTab('history');
-    tabPromptBtn.onclick = () => switchTab('prompt');
-    tabSettingsBtn.onclick = () => switchTab('settings');
-
-    if (geminiKeyInput) {
-        geminiKeyInput.oninput = () => {
-            const raw = geminiKeyInput.value;
-            const keys = raw.split(/[\n,;]+/).map(k => k.trim()).filter(k => k.length > 10);
-            if (keyCountInfo) {
-                const totalPerDay = keys.length * 1500;
-                keyCountInfo.textContent = `${keys.length} key (${totalPerDay.toLocaleString()} lượt/ngày)`;
-                keyCountInfo.style.color = keys.length > 0 ? '#107c41' : '#dc2626';
-            }
-        };
-    }
-
-    if (historySearchInput) {
-        historySearchInput.oninput = () => renderHistoryTab(historySearchInput.value);
-    }
-
-    if (addHistoryManualBtn) {
-        addHistoryManualBtn.onclick = () => {
-            const code = prompt('Nhập Số hiệu / Ký hiệu văn bản (Ví dụ: 4458/UBND-VP, 4069/QĐ-UBND):');
-            if (code && code.trim()) {
-                const title = prompt('Nhập Tiêu đề hoặc Trích yếu văn bản (tùy chọn):') || '';
-                recordPublishedDocument(code.trim(), title.trim(), '');
-                logStatus(`Đã thêm số hiệu "${code.trim()}" vào lịch sử kiểm tra trùng!`, 'success');
-            }
-        };
-    }
-
-    if (clearHistoryBtn) {
-        clearHistoryBtn.onclick = () => {
-            if (confirm('Bạn có chắc chắn muốn XÓA TOÀN BỘ lịch sử số hiệu văn bản đã lưu trên trình duyệt?')) {
-                saveDocumentHistory([]);
-                renderHistoryTab();
-                logStatus('Đã xóa toàn bộ lịch sử số hiệu văn bản.', 'info');
-            }
-        };
-    }
-
-    if (exportHistoryBtn) {
-        exportHistoryBtn.onclick = () => {
-            const list = getDocumentHistory();
-            if (list.length === 0) {
-                alert('Chưa có lịch sử văn bản nào để xuất!');
-                return;
-            }
-            let csv = '\uFEFFSố hiệu,Tiêu đề,Tệp gốc,Chuyên mục,Ngày đăng\n';
-            list.forEach(r => {
-                csv += `"${(r.code || '').replace(/"/g, '""')}","${(r.title || '').replace(/"/g, '""')}","${(r.fileName || '').replace(/"/g, '""')}","${(r.category || '').replace(/"/g, '""')}","${r.publishedAt || ''}"\n`;
-            });
-            const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = `lich_su_so_hieu_van_ban_${getTodayFormatted()}.csv`;
-            a.click();
-        };
-    }
-
-    savePromptBtn.onclick = () => {
-        savePromptForCurrentUrl(promptInput.value);
-        logStatus(`Đã lưu tùy chỉnh Prompt cho URL: "${getCurrentRouteKey()}"!`, 'success');
-        switchTab('upload');
-    };
-
-    resetPromptBtn.onclick = () => {
-        const routeKey = getCurrentRouteKey();
-        const defaultText = DEFAULT_PROMPTS[routeKey] || DEFAULT_PROMPTS['default'];
-        promptInput.value = defaultText;
-        savePromptForCurrentUrl(defaultText);
-        logStatus('Đã khôi phục Prompt mặc định!', 'info');
-    };
-
-    saveKeyBtn.onclick = () => {
-        const savedKeys = saveApiKeyList(geminiKeyInput.value);
-        GM_setValue('GEMINI_MODEL', geminiModelSelect.value);
-        if (coverQualitySelect) {
-            GM_setValue('COVER_IMAGE_QUALITY', coverQualitySelect.value);
-        }
-        if (plusOneDayCheckbox) {
-            isPlusOneDayForPublishDate = plusOneDayCheckbox.checked;
-            GM_setValue('IS_PLUS_ONE_DAY_FOR_PUBLISH_DATE', isPlusOneDayForPublishDate);
-        }
-        const qualityText = coverQualitySelect ? coverQualitySelect.options[coverQualitySelect.selectedIndex].text.split('-')[0].trim() : '';
-        const dateToggleText = isPlusOneDayForPublishDate ? 'Bật +1 ngày' : 'Mặc định web';
-        logStatus(`Đã lưu ${savedKeys.length} API Key (Hạn mức: ${(savedKeys.length * 1500).toLocaleString()} req/ngày), Model (${geminiModelSelect.value}), Ảnh bìa (${qualityText}) & Ngày đăng (${dateToggleText})!`, 'success');
-        switchTab('upload');
-    };
-
-    function showModal() {
-        modal.style.display = 'block';
-        backdrop.style.display = 'block';
-        currentRouteBadge.textContent = getCurrentRouteKey();
-        updateHistoryCountBadge();
-        updateKeyCountInfo();
-    }
-    function hideModal() {
-        modal.style.display = 'none';
-        backdrop.style.display = 'none';
-    }
-
-    updateHistoryCountBadge();
-
-    // ==========================================
-    // 3.1 BỘ QUẢN LÝ HIỂN THỊ NÚT
-    // Chỉ hiển thị khi đã đăng nhập vào quản lý và có nút Thêm mới, ẩn ở trang login
-    // ==========================================
     function normalizeVn(str) {
         return (str || '')
             .toLowerCase()
             .normalize('NFD')
             .replace(/[\u0300-\u036f]/g, '')
             .replace(/đ/g, 'd')
+            .replace(/[^a-z0-9\s]/g, ' ')
             .replace(/\s+/g, ' ')
             .trim();
     }
 
-    function generateSlug(str) {
-        return normalizeVn(str)
-            .replace(/[^a-z0-9\s-]/g, '')
-            .replace(/\s+/g, '-')
-            .replace(/-+/g, '-')
-            .replace(/^-+|-+$/g, '');
+    // ==========================================
+    // 4. LỊCH SỬ BÀI VIẾT CHỐNG TRÙNG LẶP
+    // ==========================================
+    function getPublishedHistory() {
+        const list = gmGet('DUCAN_PUBLISHED_HISTORY', []);
+        return Array.isArray(list) ? list : [];
     }
 
-    function isElementVisible(el) {
-        if (!el) return false;
-        if (el.offsetParent !== null) return true;
-        const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
-        if (style && style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0') {
-            const rect = el.getBoundingClientRect();
-            return rect.width > 0 && rect.height > 0;
-        }
-        return false;
+    function recordPublishedDocument(docCode, title, filename) {
+        const list = getPublishedHistory();
+        list.unshift({
+            docCode: docCode || '',
+            title: title || '',
+            filename: filename || '',
+            time: new Date().toISOString()
+        });
+        gmSet('DUCAN_PUBLISHED_HISTORY', list.slice(0, 100));
     }
 
-    function isUserLoggedInAndInAdmin() {
-        const hash = (window.location.hash || '').toLowerCase();
-        const pathname = (window.location.pathname || '').toLowerCase();
-
-        // 1. Nếu đang ở URL login -> ẩn hoàn toàn
-        if (hash.includes('login') || pathname.includes('login')) {
-            return false;
-        }
-
-        // 2. Nếu trên trang đang có form đăng nhập / ô nhập OTP -> ẩn hoàn toàn
-        if (document.querySelector('input[placeholder*="OTP" i]') || document.querySelector('form[action*="login" i]')) {
-            return false;
-        }
-
-        // 3. Kiểm tra các thành phần giao diện chỉ xuất hiện khi đã đăng nhập thành công
-        // (app-user-dropdown-menu, user-menu, Admin quản trị, app-header...)
-        const userMenu = document.querySelector('app-user-dropdown-menu, .user-menu, li.user-menu, app-header, .main-header');
-        if (userMenu) {
-            return true;
-        }
-
-        // Hoặc kiểm tra headers / token xác thực nếu đã bắt được
-        if (liveCmsHeaders['authorization'] || liveCmsHeaders['token']) {
-            return true;
-        }
-
-        return false;
-    }
-
-    function isArticleFormCurrentlyOpen() {
-        // 1. Kiểm tra trường Tiêu đề, Alias, Ngày đăng hoặc bất kỳ input đặc trưng nào của form bài viết
-        const formInputs = document.querySelectorAll('input[placeholder*="tiêu đề" i], input[placeholder*="title" i], input[formcontrolname*="title" i], input[formcontrolname*="name" i], input[name*="title" i], input[id*="title" i], input[id*="tieude" i], input[ng-model*="Title" i], input[formcontrolname*="alias" i], input[placeholder*="alias" i]');
-        for (const inp of formInputs) {
-            if (!inp.closest('#da-modal, .da-auto-wrapper') && isElementVisible(inp)) return true;
-        }
-
-        // 2. Kiểm tra sự xuất hiện của nút "Lưu thay đổi" / "Lưu bài viết" / "Lưu lại"
-        const saveBtns = document.querySelectorAll('button, a, .btn');
-        for (const btn of saveBtns) {
-            if (btn.closest('#da-modal, .da-auto-wrapper')) continue;
-            const t = (btn.textContent || '').trim().toLowerCase();
-            if ((t.includes('lưu thay đổi') || t.includes('lưu bài viết') || t.includes('lưu lại') || t === 'lưu') && isElementVisible(btn)) {
-                return true;
-            }
-        }
-
-        // 3. Kiểm tra nút "Chọn hình ảnh" hoặc CKEditor
-        const imgBtns = document.querySelectorAll('button, a, .btn');
-        for (const btn of imgBtns) {
-            if (btn.closest('#da-modal, .da-auto-wrapper')) continue;
-            const t = (btn.textContent || '').trim().toLowerCase();
-            if (t.includes('chọn hình') && isElementVisible(btn)) return true;
-        }
-
-        const cke = document.querySelector('.cke, ckeditor, #cke_Content, #cke_content');
-        if (cke && isElementVisible(cke) && !cke.closest('#da-modal, .da-auto-wrapper')) {
-            return true;
-        }
-
-        // 4. Kiểm tra Modal Dialog của CMS (PrimeNG / Bootstrap)
-        const cmsDialogs = document.querySelectorAll('.p-dialog, .modal.show, [role="dialog"], app-news-detail, app-them-moi');
-        for (const dlg of cmsDialogs) {
-            if (dlg.closest('#da-modal, .da-auto-wrapper')) continue;
-            if (isElementVisible(dlg)) return true;
-        }
-
-        return false;
-    }
-
-    function hasAddNewButtonOrForm() {
-        // 1. Kiểm tra nếu form "Thêm mới tin tức / bài viết" đang mở sẵn
-        if (isArticleFormCurrentlyOpen()) {
-            return true;
-        }
-
-        // 2. Quét các nút hoặc liên kết "+ Thêm mới" trên trang quản lý
-        const candidateEls = document.querySelectorAll('button, a, .btn, [role="button"]');
-        for (const el of candidateEls) {
-            if (el.closest('#da-modal, .da-auto-wrapper')) continue;
-            const text = (el.textContent || '').trim().toLowerCase().replace(/\s+/g, ' ');
-            const title = (el.getAttribute('title') || '').toLowerCase();
-            const aria = (el.getAttribute('aria-label') || '').toLowerCase();
-            if (text.includes('thêm mới') || title.includes('thêm mới') || aria.includes('thêm mới') || normalizeVn(text).includes('them moi')) {
-                if (isElementVisible(el)) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
-    function updateButtonVisibility() {
-        const shouldShow = isUserLoggedInAndInAdmin() && hasAddNewButtonOrForm();
-        if (shouldShow) {
-            if (container.style.display === 'none') {
-                container.style.display = 'block';
-            }
-        } else {
-            if (container.style.display !== 'none') {
-                container.style.display = 'none';
-                if (modal && modal.style.display !== 'none') {
-                    hideModal();
-                }
-            }
-        }
-    }
-
-    window.addEventListener('hashchange', () => {
-        if (currentRouteBadge) currentRouteBadge.textContent = getCurrentRouteKey();
-        updateButtonVisibility();
-    });
-    window.addEventListener('popstate', () => {
-        updateButtonVisibility();
-    });
-
-    // Theo dõi thay đổi DOM khi Angular render component hoặc view mới
-    let daDomCheckTimer = null;
-    const daDomObserver = new MutationObserver(() => {
-        if (daDomCheckTimer) clearTimeout(daDomCheckTimer);
-        daDomCheckTimer = setTimeout(() => {
-            updateButtonVisibility();
-            localizeCalendarDOM();
-            configurePrimeNgLocale();
-        }, 150);
-    });
-    daDomObserver.observe(document.body, { childList: true, subtree: true });
-
-    // Kiểm tra định kỳ (fallback)
-    setInterval(() => {
-        updateButtonVisibility();
-        localizeCalendarDOM();
-        configurePrimeNgLocale();
-    }, 1000);
-
-    // Bắt sự kiện click trên toàn trang để việt hoá lịch ngay lập tức khi người dùng bấm mở
-    document.addEventListener('click', (e) => {
-        if (e.target.closest('p-calendar, .p-datepicker, .p-datepicker-trigger, button, a')) {
-            setTimeout(localizeCalendarDOM, 10);
-            setTimeout(localizeCalendarDOM, 50);
-            setTimeout(localizeCalendarDOM, 150);
-            setTimeout(localizeCalendarDOM, 300);
-        }
-    }, true);
-
-    // Đồng bộ giá trị Ngày đăng nếu người dùng tự chỉnh sửa thủ công trên Form
-    const handleDateManualInput = (e) => {
-        if (!e.isTrusted) return; // Chỉ nhận tương tác thực tế từ người dùng, bỏ qua các event do script tự dispatch
-        const inp = e.target;
-        if (inp && inp.tagName === 'INPUT' && !inp.closest('#da-modal, .da-auto-wrapper')) {
-            const pCal = inp.closest('p-calendar');
-            const fcName = (inp.getAttribute('formcontrolname') || '').toLowerCase();
-            if (pCal || fcName.includes('date') || fcName.includes('publish') || (inp.value && inp.value.includes('/') && inp.value.length >= 10)) {
-                if (inp.value && inp.value.trim().length >= 8) {
-                    currentPublishDateStr = inp.value.trim();
-                    isDateManuallyEditedByUser = true;
-                }
-            }
-        }
-    };
-    document.addEventListener('input', handleDateManualInput, true);
-    document.addEventListener('change', handleDateManualInput, true);
-
-    // Kích hoạt kiểm tra ngay khi nạp trang
-    updateButtonVisibility();
-    localizeCalendarDOM();
-    configurePrimeNgLocale();
-
-    openBtn.onclick = showModal;
-    closeBtn.onclick = hideModal;
-    closeBtn2.onclick = hideModal;
-    backdrop.onclick = hideModal;
-    addMoreBtn.onclick = () => fileInput.click();
-
-    const resetAllBtn = document.getElementById('da-reset-all-btn');
-
-    function resetAll() {
-        stagedFiles = [];
-        coverImageBlob = null;
-        coverFileName = '';
-        currentUploadedAvatarUrl = '';
-        currentEditorContentHtml = '';
-        currentArticleTitleText = '';
-        currentArticleTypeId = '';
-        currentArticleTypeName = '';
-        currentPublishDateStr = '';
-        isDateManuallyEditedByUser = false;
-        if (duplicateAlert) {
-            duplicateAlert.style.display = 'none';
-            duplicateAlert.innerHTML = '';
-        }
-        if (fileTableContainer) fileTableContainer.style.display = 'none';
-        if (fileTableBody) fileTableBody.innerHTML = '';
-        if (fileCountSpan) fileCountSpan.textContent = '0';
-        if (previewArea) previewArea.style.display = 'none';
-        if (coverPreview) coverPreview.src = '';
-        if (previewInfo) previewInfo.textContent = '';
-        if (fileInput) fileInput.value = '';
-        if (statusLog) {
-            statusLog.innerHTML = '<div class="da-log-item da-log-info"><span>ℹ</span> Sẵn sàng. Hãy kéo thả file vào khung phía trên.</div>';
-        }
-        if (startProcessBtn) {
-            startProcessBtn.disabled = false;
-            startProcessBtn.textContent = '🚀 Bắt đầu Phân tích AI & Điền vào Form';
-        }
-        logStatus('Đã làm lại từ đầu! Hãy kéo thả file mới vào khung.', 'info');
-    }
-
-    if (resetAllBtn) {
-        resetAllBtn.onclick = (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            resetAll();
-        };
-    }
-
-    // Tự động Reset toàn bộ tệp và modal sau khi người dùng bấm "Lưu thay đổi" bài viết
-    document.addEventListener('click', (e) => {
-        const target = e.target.closest('button, a, input[type="submit"]');
-        if (target && target.textContent) {
-            const txt = target.textContent.trim().toLowerCase();
-            if (txt.includes('lưu thay đổi') || txt.includes('lưu bài viết') || txt.includes('lưu và đóng') || txt.includes('lưu lại')) {
-                // Đợi 1.2s sau khi gửi lưu xong sẽ tự động dọn sạch dữ liệu cũ
-                setTimeout(() => {
-                    resetAll();
-                    hideModal();
-                }, 1200);
-            }
-        }
-    }, true);
-
-    function logStatus(msg, type = 'info') {
-        const item = document.createElement('div');
-        item.className = `da-log-item da-log-${type}`;
-        item.innerHTML = `<span>${type === 'success' ? '✔' : type === 'error' ? '✖' : 'ℹ'}</span> ${msg}`;
-        statusLog.appendChild(item);
-        statusLog.scrollTop = statusLog.scrollHeight;
+    function checkDuplicateDocument(filename) {
+        const list = getPublishedHistory();
+        const normName = normalizeVn(filename.replace(/\.[^/.]+$/, ''));
+        return list.find(it => normalizeVn(it.filename.replace(/\.[^/.]+$/, '')) === normName);
     }
 
     // ==========================================
-    // 4. QUẢN LÝ FILE STAGING & BẢNG FILE
+    // 5. XỬ LÝ NGÀY BAN HÀNH & NGÀY ĐĂNG (+1 NGÀY CHO VĂN BẢN XÃ)
     // ==========================================
-    // Chặn hoàn toàn hành vi của trình duyệt tự mở file sang tab mới trên toàn trang
-    window.addEventListener('dragover', (e) => {
-        e.preventDefault();
-    }, false);
-
-    window.addEventListener('drop', (e) => {
-        e.preventDefault();
-        if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-            // Tự động nhận file nếu thả vào modal hoặc thả khi nút/modal đang hiển thị
-            const isModalVisible = modal && modal.style.display === 'block';
-            const isButtonVisible = container && container.style.display !== 'none';
-            if ((isModalVisible || isButtonVisible) && (isModalVisible || e.target.closest('#da-modal, #da-dropzone, .da-auto-wrapper'))) {
-                addFilesToStaging(Array.from(e.dataTransfer.files));
-                if (!isModalVisible) showModal();
-            }
-        }
-    }, false);
-
-    dropzone.onclick = (e) => {
-        if (e.target.tagName !== 'INPUT') fileInput.click();
-    };
-    dropzone.ondragover = (e) => {
-        e.preventDefault();
-        dropzone.classList.add('dragover');
-    };
-    dropzone.ondragleave = () => dropzone.classList.remove('dragover');
-    dropzone.ondrop = (e) => {
-        e.preventDefault();
-        dropzone.classList.remove('dragover');
-        if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-            addFilesToStaging(Array.from(e.dataTransfer.files));
-        }
-    };
-    fileInput.onchange = (e) => {
-        if (e.target.files && e.target.files.length > 0) {
-            addFilesToStaging(Array.from(e.target.files));
-            fileInput.value = ''; // Reset input để có thể chọn lại file cùng tên
-        }
-    };
-
-    function addFilesToStaging(newFiles) {
-        let foundDups = [];
-        newFiles.forEach(file => {
-            // Kiểm tra trùng tên trong danh sách đang chọn
-            if (!stagedFiles.some(item => item.file.name === file.name)) {
-                const isPdf = file.name.toLowerCase().endsWith('.pdf');
-                const hasCoverAlready = stagedFiles.some(item => item.isCover);
-
-                stagedFiles.push({
-                    id: Math.random().toString(36).substring(2, 9),
-                    file: file,
-                    sendToGemini: isPdf, // Mặc định PDF gửi AI
-                    isCover: isPdf && !hasCoverAlready // Mặc định PDF đầu tiên làm ảnh bìa
-                });
-
-                // Kiểm tra trùng lặp với lịch sử văn bản đã lưu trong trình duyệt
-                const dup = checkDuplicateDocument('', file.name);
-                if (dup) {
-                    foundDups.push({ file: file.name, dup });
-                }
-            }
-        });
-
-        if (duplicateAlert) {
-            if (foundDups.length > 0) {
-                duplicateAlert.style.display = 'block';
-                duplicateAlert.innerHTML = `
-                    <div style="font-weight: 700; color: #b45309; margin-bottom: 4px;">⚠️ PHÁT HIỆN ${foundDups.length} VĂN BẢN CÓ NGUY CƠ TRÙNG LẶP:</div>
-                    <ul style="margin: 0; padding-left: 18px;">
-                        ${foundDups.map(d => `
-                            <li style="margin-bottom: 3px;">
-                                Tệp <b>"${d.file}"</b> trùng với số hiệu/văn bản <b>"${d.dup.code || d.dup.fileName}"</b> 
-                                (đã đăng ngày <i>${d.dup.publishedAt}</i>).
-                            </li>
-                        `).join('')}
-                    </ul>
-                `;
-            } else {
-                duplicateAlert.style.display = 'none';
-            }
-        }
-
-        renderFileTable();
-        logStatus(`Đã nạp ${stagedFiles.length} tệp. Hãy chọn tệp gửi AI và bấm "Bắt đầu"`, 'info');
+    function parseVnDateStr(str) {
+        if (!str) return null;
+        const m = String(str).match(/(\d{1,2})[\/\-\.](\d{1,2})[\/\-\.](\d{4})/);
+        if (!m) return null;
+        const d = parseInt(m[1], 10);
+        const mo = parseInt(m[2], 10);
+        const y = parseInt(m[3], 10);
+        if (mo < 1 || mo > 12 || d < 1 || d > 31) return null;
+        return new Date(y, mo - 1, d, new Date().getHours(), new Date().getMinutes(), 0);
     }
 
-    function renderFileTable() {
-        if (stagedFiles.length === 0) {
-            fileTableContainer.style.display = 'none';
-            return;
+    function extractDocumentDateFromText(text, filename = '') {
+        const combined = `${filename}\n${text || ''}`;
+        // Tìm ngày ở mẫu "ngày DD tháng MM năm YYYY"
+        const m1 = combined.match(/ngày\s+(\d{1,2})\s+tháng\s+(\d{1,2})\s+năm\s+(\d{4})/i);
+        if (m1) {
+            return parseVnDateStr(`${m1[1]}/${m1[2]}/${m1[3]}`);
         }
-        fileTableContainer.style.display = 'block';
-        fileCountSpan.textContent = stagedFiles.length;
-        fileTableBody.innerHTML = '';
-
-        stagedFiles.forEach(item => {
-            const tr = document.createElement('tr');
-            const isPdf = item.file.name.toLowerCase().endsWith('.pdf');
-            const sizeKb = (item.file.size / 1024).toFixed(1);
-
-            tr.innerHTML = `
-                <td>
-                    <div style="font-weight: 500; display: flex; align-items: center; gap: 6px;">
-                        <span>${isPdf ? '📄' : '📎'}</span>
-                        <span>${item.file.name}</span>
-                    </div>
-                    <div style="font-size: 11px; color: #64748b; margin-left: 22px;">${sizeKb} KB</div>
-                </td>
-                <td style="text-align: center;">
-                    <input type="checkbox" class="da-chk-gemini" data-id="${item.id}" ${item.sendToGemini ? 'checked' : ''} style="cursor: pointer; width: 16px; height: 16px;" />
-                </td>
-                <td style="text-align: center;">
-                    <input type="radio" name="da-cover-radio" class="da-rad-cover" data-id="${item.id}" ${item.isCover ? 'checked' : ''} style="cursor: pointer; width: 16px; height: 16px;" />
-                </td>
-                <td style="text-align: center;">
-                    <button class="da-btn da-btn-danger da-btn-del" data-id="${item.id}" title="Bỏ tệp này">&times;</button>
-                </td>
-            `;
-            fileTableBody.appendChild(tr);
-        });
-
-        // Gắn sự kiện thay đổi
-        document.querySelectorAll('.da-chk-gemini').forEach(chk => {
-            chk.onchange = (e) => {
-                const id = e.target.getAttribute('data-id');
-                const target = stagedFiles.find(f => f.id === id);
-                if (target) target.sendToGemini = e.target.checked;
-            };
-        });
-
-        document.querySelectorAll('.da-rad-cover').forEach(rad => {
-            rad.onchange = (e) => {
-                const id = e.target.getAttribute('data-id');
-                stagedFiles.forEach(f => f.isCover = (f.id === id));
-            };
-        });
-
-        document.querySelectorAll('.da-btn-del').forEach(btn => {
-            btn.onclick = (e) => {
-                const id = e.target.getAttribute('data-id');
-                stagedFiles = stagedFiles.filter(f => f.id !== id);
-                if (stagedFiles.length > 0 && !stagedFiles.some(f => f.isCover)) {
-                    const firstPdf = stagedFiles.find(f => f.file.name.toLowerCase().endsWith('.pdf'));
-                    if (firstPdf) firstPdf.isCover = true;
-                }
-                renderFileTable();
-            };
-        });
-    }
-
-    // ==========================================
-    // 5. AUTH HEADERS & MEDIA API (ĐỒNG BỘ HEADERS & UPLOAD LÊN IGOVMEDIA)
-    // ==========================================
-    function getCmsAuthHeaders() {
-        const headers = {
-            'unitcode': liveCmsHeaders['unitcode'] || 'LDG',
-            'deviceid': liveCmsHeaders['deviceid'] || 'Web;Chrome;cd3a6920-b9fc-4380-9f62-98b07f462b00'
-        };
-        if (liveCmsHeaders['currentpublicip']) {
-            headers['currentpublicip'] = liveCmsHeaders['currentpublicip'];
-        }
-        if (liveCmsHeaders['authorization'] || liveCmsHeaders['Authorization']) {
-            headers['Authorization'] = liveCmsHeaders['authorization'] || liveCmsHeaders['Authorization'];
-        }
-
-        // 1. Quét thêm localStorage nếu chưa có
-        try {
-            for (let i = 0; i < localStorage.length; i++) {
-                const k = localStorage.key(i);
-                const v = localStorage.getItem(k);
-                if (k.toLowerCase().includes('device') && !liveCmsHeaders['deviceid']) headers['deviceid'] = v.replace(/^"|"$/g, '');
-                if (k.toLowerCase().includes('unit') && !liveCmsHeaders['unitcode']) headers['unitcode'] = v.replace(/^"|"$/g, '');
-                if ((k.toLowerCase().includes('token') || k.toLowerCase().includes('auth')) && !headers['Authorization']) {
-                    headers['Authorization'] = v.replace(/^"|"$/g, '');
-                }
-            }
-        } catch (e) { }
-
-        // 2. Quét sessionStorage
-        try {
-            for (let i = 0; i < sessionStorage.length; i++) {
-                const k = sessionStorage.key(i);
-                const v = sessionStorage.getItem(k);
-                if (!headers['deviceid'] && k.toLowerCase().includes('device')) headers['deviceid'] = v.replace(/^"|"$/g, '');
-                if (!headers['Authorization'] && (k.toLowerCase().includes('token') || k.toLowerCase().includes('auth'))) {
-                    headers['Authorization'] = v.replace(/^"|"$/g, '');
-                }
-            }
-        } catch (e) { }
-
-        // 3. Quét AngularJS $http defaults
-        if (window.angular) {
-            try {
-                const injector = window.angular.element(document.body).injector() || window.angular.element(document.querySelector('.modal, form, [ng-app]') || document.body).injector();
-                if (injector && injector.has('$http')) {
-                    const http = injector.get('$http');
-                    const common = http.defaults.headers.common || {};
-                    if (common['deviceid']) headers['deviceid'] = common['deviceid'];
-                    if (common['unitcode']) headers['unitcode'] = common['unitcode'];
-                    if (common['currentpublicip']) headers['currentpublicip'] = common['currentpublicip'];
-                    if (common['Authorization'] || common['authorization']) headers['Authorization'] = common['Authorization'] || common['authorization'];
-                }
-            } catch (e) { }
-        }
-
-        if (headers['Authorization'] && !headers['Authorization'].startsWith('Bearer ')) {
-            headers['Authorization'] = `Bearer ${headers['Authorization']}`;
-        }
-        return headers;
-    }
-
-    function formatDateFolder(d) {
-        if (!d || isNaN(d.getTime())) return getTodayFormatted();
-        const dd = String(d.getDate()).padStart(2, '0');
-        const mm = String(d.getMonth() + 1).padStart(2, '0');
-        const yyyy = d.getFullYear();
-        return `${dd}-${mm}-${yyyy}`;
-    }
-
-    async function getOrCreateFolderByDate(customDateStr) {
-        const folderName = customDateStr || getTodayFormatted();
-        const origin = window.location.origin;
-        const authHeaders = getCmsAuthHeaders();
-
-        try {
-            // 1. Lấy danh sách thư mục
-            const folderRes = await new Promise((resolve) => {
-                const xhr = new XMLHttpRequest();
-                xhr.open('POST', `${origin}/api/media/FoldersByUser`);
-                xhr.setRequestHeader('Content-Type', 'application/json');
-                for (const h in authHeaders) xhr.setRequestHeader(h, authHeaders[h]);
-                xhr.withCredentials = true;
-
-                xhr.onload = () => {
-                    if (xhr.status >= 200 && xhr.status < 300) {
-                        try { resolve(JSON.parse(xhr.responseText)); } catch (e) { resolve(null); }
-                    } else resolve(null);
-                };
-                xhr.onerror = () => resolve(null);
-                xhr.send('{}');
-            });
-
-            let rootId = 'a485360c-1319-4115-9701-8ae0cf7641d7';
-            if (folderRes && folderRes.Result && folderRes.Result.length > 0) {
-                const root = folderRes.Result.find(f => f.Name === 'Root') || folderRes.Result[0];
-                rootId = root.Id;
-
-                // Kiểm tra thư mục ngày theo ngày đăng đã có chưa
-                const existingFolder = (root.ChildrenFolders || []).find(f => f.Name === folderName);
-                if (existingFolder) {
-                    return existingFolder.Id;
-                }
-            }
-
-            // 2. Tạo thư mục ngày mới nếu chưa có
-            const createRes = await new Promise((resolve) => {
-                const xhr = new XMLHttpRequest();
-                xhr.open('POST', `${origin}/api/media/AddFolder`);
-                xhr.setRequestHeader('Content-Type', 'application/json');
-                for (const h in authHeaders) xhr.setRequestHeader(h, authHeaders[h]);
-                xhr.withCredentials = true;
-
-                xhr.onload = () => {
-                    if (xhr.status >= 200 && xhr.status < 300) {
-                        try { resolve(JSON.parse(xhr.responseText)); } catch (e) { resolve(null); }
-                    } else resolve(null);
-                };
-                xhr.onerror = () => resolve(null);
-                xhr.send(JSON.stringify({ Name: folderName, ParentId: rootId }));
-            });
-
-            if (createRes && createRes.Result) {
-                return typeof createRes.Result === 'string' ? createRes.Result : createRes.Result.Id;
-            }
-        } catch (e) {
-            console.warn('Lỗi kiểm tra/tạo thư mục ngày:', e);
+        // Tìm DD/MM/YYYY
+        const m2 = combined.match(/(\d{1,2})\/(\d{1,2})\/(20\d{2})/);
+        if (m2) {
+            return parseVnDateStr(`${m2[1]}/${m2[2]}/${m2[3]}`);
         }
         return null;
     }
 
-    // Alias tương thích ngược
-    const getOrCreateTodayFolder = getOrCreateFolderByDate;
+    function computePublishDate(aiDateStr, extractedText, filename, title, docCode, issuerLevel) {
+        let baseDate = parseVnDateStr(aiDateStr) || extractDocumentDateFromText(extractedText, filename) || new Date();
+        const levelNorm = normalizeVn(issuerLevel || '');
+        const isCommune = levelNorm.includes('xa') || (!levelNorm && /xa duc an|ubnd xa/i.test(normalizeVn(title + ' ' + docCode)));
 
-    async function uploadFileToLamDongMedia(fileOrBlob, filename, folderId) {
-        const origin = window.location.origin;
-        const isImage = filename.toLowerCase().match(/\.(jpg|jpeg|png|gif|webp|bmp)$/);
-        const authHeaders = getCmsAuthHeaders();
-
-        const formData = new FormData();
-        formData.append('Files[]', fileOrBlob, filename);
-        if (folderId) {
-            formData.append('FolderId', folderId);
+        const finalDate = new Date(baseDate.getTime());
+        let addedDay = false;
+        if (isPlusOneDayForPublishDate && isCommune) {
+            finalDate.setDate(finalDate.getDate() + 1);
+            addedDay = true;
         }
-        formData.append('FileType', isImage ? 'image' : 'file');
-        formData.append('HasThumb', 'true');
+        return {
+            dateObj: finalDate,
+            addedDay: addedDay,
+            formatted: `${String(finalDate.getDate()).padStart(2, '0')}/${String(finalDate.getMonth() + 1).padStart(2, '0')}/${finalDate.getFullYear()}`
+        };
+    }
 
-        return new Promise((resolve) => {
-            const xhr = new XMLHttpRequest();
-            xhr.open('POST', `${origin}/api/media/UploadFile`);
-            for (const h in authHeaders) xhr.setRequestHeader(h, authHeaders[h]);
-            xhr.withCredentials = true;
+    // ==========================================
+    // 6. TƯƠNG TÁC CỔNG ASP.NET WEBFORMS & TELERIK IFRAME
+    // ==========================================
+    function findAddNewButtonInDoc(doc) {
+        if (!doc) return null;
+        const items = doc.querySelectorAll('.rtbItem.rtbBtn, a.rtbWrap, button, input[type="button"]');
+        for (const el of items) {
+            const textEl = el.querySelector ? (el.querySelector('.rtbText') || el) : el;
+            const txt = (textEl.textContent || el.value || '').trim();
+            if (txt === 'Thêm mới') {
+                return el.querySelector('a.rtbWrap') || el;
+            }
+        }
+        return null;
+    }
 
-            xhr.onload = function () {
-                if (xhr.status >= 200 && xhr.status < 300) {
+    function findInsertIframe() {
+        // Tìm iframe đang mở trong dialog windialog có chứa form bài viết (ctrlAI9_fvArticle_txtTitle)
+        const dialogs = Array.from(document.querySelectorAll('div[type="configDialog"].windialog iframe, iframe[src*="ModuleController.aspx"]'));
+        for (const ifr of dialogs) {
+            try {
+                const iDoc = ifr.contentDocument || (ifr.contentWindow && ifr.contentWindow.document);
+                if (iDoc && iDoc.getElementById('ctrlAI9_fvArticle_txtTitle')) {
+                    return ifr;
+                }
+            } catch (e) { }
+        }
+        return null;
+    }
+
+    function waitForIframeLoad(iframe, timeoutMs = 30000) {
+        return new Promise((resolve, reject) => {
+            let done = false;
+            const timer = setTimeout(() => {
+                if (!done) {
+                    done = true;
+                    iframe.removeEventListener('load', onLoad);
+                    reject(new Error('Quá thời gian chờ tải lại form sau khi upload (30s).'));
+                }
+            }, timeoutMs);
+
+            function onLoad() {
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
+                // Đợi Telerik $find sẵn sàng (tối đa 5 giây) để đảm bảo RadEditor & RadDatePicker đã khởi tạo
+                const pollStart = Date.now();
+                (function waitTelerik() {
                     try {
-                        const res = JSON.parse(xhr.responseText);
-                        const domain = res.Domain || 'https://igovmedia.lamdongtructuyen.vn/';
-                        const baseDomain = domain.endsWith('/') ? domain.slice(0, -1) : domain;
-
-                        if (res.Result) {
-                            const item = Array.isArray(res.Result) ? res.Result[0] : (res.Result.Files ? res.Result.Files[0] : res.Result);
-                            if (item && item.Url) {
-                                const fullUrl = item.Url.startsWith('http') ? item.Url : `${baseDomain}${item.Url}`;
-                                resolve({
-                                    id: item.Id,
-                                    name: item.Name || filename,
-                                    url: item.Url,
-                                    thumbUrl: item.ThumbUrl,
-                                    fullUrl: fullUrl
-                                });
-                                return;
-                            }
+                        const w = iframe.contentWindow;
+                        if (w && typeof w.$find === 'function' && w.$find('ctrlAI9_fvArticle_editContent')) {
+                            setTimeout(() => resolve(iframe), 200);
+                            return;
                         }
-                        resolve(null);
-                    } catch (e) {
-                        resolve(null);
+                    } catch (e) { }
+                    if (Date.now() - pollStart < 5000) {
+                        setTimeout(waitTelerik, 150);
+                    } else {
+                        setTimeout(() => resolve(iframe), 300);
                     }
-                } else {
-                    console.warn('UploadFile HTTP Error:', xhr.status, xhr.responseText);
-                    resolve(null);
-                }
-            };
-            xhr.onerror = () => resolve(null);
-            xhr.send(formData);
+                })();
+            }
+
+            iframe.addEventListener('load', onLoad, { once: true });
         });
     }
 
-    // ==========================================
-    // 6. TỰ ĐỘNG MỞ FORM "+ THÊM MỚI" NẾU CHƯA MỞ
-    // ==========================================
-    async function ensureCreateFormIsOpen() {
-        if (isArticleFormCurrentlyOpen()) {
-            logStatus('Đã phát hiện Form bài viết đang mở sẵn. Sẽ điền trực tiếp vào Form này!', 'info');
-            return true;
-        }
+    async function ensureCreateFormIsOpen(logFn) {
+        let ifr = findInsertIframe();
+        if (ifr) return ifr;
 
-        logStatus('Form chưa mở. Đang tự động nhấn "+ Thêm mới"...', 'info');
-        const candidateBtns = Array.from(document.querySelectorAll('button, a, .btn, [role="button"]'));
-        const addBtn = candidateBtns.find(b => {
-            if (b.closest('#da-modal, .da-auto-wrapper')) return false;
-            const text = (b.textContent || '').trim().toLowerCase().replace(/\s+/g, ' ');
-            const title = (b.getAttribute('title') || '').toLowerCase();
-            const aria = (b.getAttribute('aria-label') || '').toLowerCase();
-            const isMatch = text.includes('thêm mới') || title.includes('thêm mới') || aria.includes('thêm mới') || normalizeVn(text).includes('them moi');
-            return isMatch && isElementVisible(b);
-        });
-
-        if (addBtn) {
-            addBtn.click();
-            logStatus('Đã nhấn "+ Thêm mới", đang chờ mở Form...', 'info');
-            for (let t = 0; t < 15; t++) {
-                await new Promise(r => setTimeout(r, 200));
-                if (isArticleFormCurrentlyOpen()) {
-                    logStatus('Form "Thêm mới tin tức" đã mở thành công!', 'success');
-                    autoSelectArticleType();
-                    return true;
-                }
+        logFn('Đang tự động tìm và bấm nút "Thêm mới"...', 'info');
+        let addBtn = findAddNewButtonInDoc(document);
+        if (!addBtn) {
+            const innerIframes = document.querySelectorAll('iframe');
+            for (const f of innerIframes) {
+                try {
+                    const fDoc = f.contentDocument || (f.contentWindow && f.contentWindow.document);
+                    addBtn = findAddNewButtonInDoc(fDoc);
+                    if (addBtn) break;
+                } catch (e) { }
             }
         }
-        return false;
-    }
 
-    // ==========================================
-    // 7. XỬ LÝ CHÍNH KHI NHẤN NÚT BẮT ĐẦU
-    // ==========================================
-    startProcessBtn.onclick = async () => {
-        if (stagedFiles.length === 0) {
-            logStatus('Chưa có tệp nào được chọn. Vui lòng kéo thả file vào khung!', 'error');
-            return;
+        if (!addBtn) {
+            throw new Error('Không tìm thấy nút "Thêm mới" trên giao diện. Hãy mở sẵn tab Quản trị tin tức rồi thử lại!');
         }
 
-        startProcessBtn.disabled = true;
-        startProcessBtn.textContent = '⏳ Đang xử lý & Upload...';
+        addBtn.click();
 
+        // Đợi tối đa 15 giây cho windialog + iframe Insert load xong
+        const startTime = Date.now();
+        while (Date.now() - startTime < 15000) {
+            await new Promise(r => setTimeout(r, 350));
+            ifr = findInsertIframe();
+            if (ifr) {
+                // Đợi thêm 400ms cho Telerik $find sẵn sàng
+                await new Promise(r => setTimeout(r, 400));
+                return ifr;
+            }
+        }
+        throw new Error('Đã bấm Thêm mới nhưng chưa thấy cửa sổ form Tạo bài viết xuất hiện.');
+    }
+
+    function getRadEditorHtml(win, doc, editorId) {
         try {
-            // 1. Mở form Thêm mới nếu chưa mở
-            await ensureCreateFormIsOpen();
-
-            // 2. Xử lý Ảnh bìa Trang 1
-            let coverItem = stagedFiles.find(f => f.isCover);
-            if (!coverItem) coverItem = stagedFiles.find(f => f.file.name.toLowerCase().endsWith('.pdf')) || stagedFiles[0];
-
-            coverImageBlob = null;
-            coverFileName = coverItem.file.name.replace(/\.[^/.]+$/, "") + "_cover.jpg";
-
-            if (coverItem.file.name.toLowerCase().endsWith('.pdf')) {
-                logStatus(`Đang render Trang 1 của "${coverItem.file.name}" làm ảnh bìa...`, 'info');
-                const pdfData = await coverItem.file.arrayBuffer();
-                const loadingTask = window.pdfjsLib.getDocument({ data: pdfData });
-                const pdfDoc = await loadingTask.promise;
-
-                const coverConfig = getCoverQualityConfig();
-                const page1 = await pdfDoc.getPage(1);
-                const scale = coverConfig.scale;
-                const viewport = page1.getViewport({ scale });
-
-                const canvas = document.createElement('canvas');
-                const context = canvas.getContext('2d');
-                canvas.width = viewport.width;
-                canvas.height = viewport.height;
-
-                await page1.render({ canvasContext: context, viewport }).promise;
-                coverImageBlob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', coverConfig.quality));
-
-                coverPreview.src = URL.createObjectURL(coverImageBlob);
-                previewInfo.textContent = `Tệp: ${coverItem.file.name} (${(coverImageBlob.size / 1024).toFixed(1)} KB)`;
-                previewArea.style.display = 'flex';
-                logStatus(`Tạo ảnh bìa trang 1 thành công (${(coverImageBlob.size / 1024).toFixed(1)} KB - ${coverConfig.label})!`, 'success');
-            } else if (coverItem.file.type.startsWith('image/')) {
-                coverImageBlob = coverItem.file;
-                coverPreview.src = URL.createObjectURL(coverImageBlob);
-                previewArea.style.display = 'flex';
-            }
-
-            // 3. Trích xuất text gửi cho AI
-            const geminiFiles = stagedFiles.filter(f => f.sendToGemini);
-            if (geminiFiles.length === 0) {
-                logStatus('Không có file nào được chọn để gửi cho AI! Hãy tích chọn "🤖 Gửi Gemini".', 'error');
-                startProcessBtn.disabled = false;
-                startProcessBtn.textContent = '🚀 Bắt đầu Phân tích AI & Điền vào Form';
-                return;
-            }
-
-            let combinedExtractedText = '';
-            for (const item of geminiFiles) {
-                if (item.file.name.toLowerCase().endsWith('.pdf')) {
-                    logStatus(`Đang trích xuất toàn bộ chữ từ: "${item.file.name}"...`, 'info');
-                    const pdfData = await item.file.arrayBuffer();
-                    const loadingTask = window.pdfjsLib.getDocument({ data: pdfData });
-                    const pdfDoc = await loadingTask.promise;
-
-                    combinedExtractedText += `\n\n=== TỆP TIN: ${item.file.name} (${pdfDoc.numPages} trang) ===\n`;
-                    for (let p = 1; p <= pdfDoc.numPages; p++) {
-                        const page = await pdfDoc.getPage(p);
-                        const textContent = await page.getTextContent();
-                        const pageText = textContent.items.map(it => it.str).join(' ');
-                        combinedExtractedText += `\n--- Trang ${p} ---\n` + pageText;
-                    }
-                } else {
-                    combinedExtractedText += `\n\n=== TỆP PHỤ LỤC: ${item.file.name} ===\n`;
+            if (win && typeof win.$find === 'function') {
+                const ed = win.$find(editorId);
+                if (ed && typeof ed.get_html === 'function') {
+                    return ed.get_html(true) || '';
                 }
             }
-
-            let base64CoverImage = null;
-            if (coverImageBlob) {
-                base64CoverImage = await new Promise((resolve) => {
-                    const reader = new FileReader();
-                    reader.onloadend = () => resolve(reader.result ? reader.result.split(',')[1] : null);
-                    reader.readAsDataURL(coverImageBlob);
-                });
-            }
-
-            // 4. Gọi Gemini AI với kho Multi-Key & Multi-Model Fallback
-            const apiKeys = getApiKeyList();
-            if (apiKeys.length === 0) {
-                logStatus('Chưa có Gemini API Key! Bấm vào tab "⚙ Cấu hình AI" để nhập ít nhất 1 Key.', 'error');
-                switchTab('settings');
-                startProcessBtn.disabled = false;
-                startProcessBtn.textContent = '🚀 Bắt đầu Phân tích AI & Điền vào Form';
-                return;
-            }
-            logStatus(`Đang gửi dữ liệu phân tích tới Gemini AI (${apiKeys.length} key trong kho dự phòng)...`, 'info');
-
-            const aiResult = await callGeminiAIWithRoutePrompt(combinedExtractedText, geminiFiles[0].file.name, base64CoverImage, apiKeys);
-            logStatus('Gemini AI đã phân tích và sinh nội dung hoàn tất!', 'success');
-
-            // 5. TÍNH TOÁN NGÀY ĐĂNG & TẠO THƯ MỤC LƯU TRỮ THEO ĐÚNG NGÀY ĐĂNG
-            const finalTitle = (aiResult && aiResult.title && aiResult.title.trim()) ? aiResult.title.trim() : (geminiFiles[0]?.file?.name?.replace(/\.[^/.]+$/, "") || '');
-            const cleanDocCode = (aiResult && aiResult.documentCode ? aiResult.documentCode : '').replace(/\s*\/\s*/g, '/').trim();
-            const pubDateResult = computePublishDate(
-                aiResult.documentDate,
-                combinedExtractedText,
-                geminiFiles[0]?.file?.name || '',
-                finalTitle,
-                cleanDocCode,
-                aiResult.issuerLevel
-            );
-
-            // Thư mục lưu trữ trên Media Lâm Đồng theo đúng Ngày đăng
-            const targetFolderDateStr = formatDateFolder(pubDateResult.dateObj);
-            const folderBadge = document.getElementById('da-current-folder-badge');
-            if (folderBadge) folderBadge.textContent = targetFolderDateStr;
-            logStatus(`Đang đồng bộ thư mục theo ngày đăng "${targetFolderDateStr}" trên máy chủ Media...`, 'info');
-            const targetFolderId = await getOrCreateFolderByDate(targetFolderDateStr);
-
-            // 6. UPLOAD THỰC TẾ LÊN MÁY CHỦ MEDIA LÂM ĐỒNG VÀO THƯ MỤC NGÀY ĐĂNG
-            logStatus(`Đang tải các tệp tin và ảnh bìa vào thư mục "${targetFolderDateStr}"...`, 'info');
-
-            // Upload ảnh bìa
-            let uploadedCover = null;
-            if (coverImageBlob) {
-                uploadedCover = await uploadFileToLamDongMedia(coverImageBlob, coverFileName, targetFolderId);
-                if (uploadedCover) {
-                    logStatus(`Đã tải ảnh bìa lên thư mục ${targetFolderDateStr}: ${uploadedCover.fullUrl}`, 'success');
-                }
-            }
-
-            // Upload toàn bộ các file đính kèm
-            const uploadedAttachments = [];
-            for (const item of stagedFiles) {
-                logStatus(`Đang tải file lên máy chủ: "${item.file.name}"...`, 'info');
-                const uploadRes = await uploadFileToLamDongMedia(item.file, item.file.name, targetFolderId);
-                if (uploadRes) {
-                    uploadedAttachments.push(uploadRes);
-                    logStatus(`✔ Tải thành công: ${item.file.name}`, 'success');
-                } else {
-                    // Fallback link tương đối vào đúng thư mục ngày đăng
-                    uploadedAttachments.push({
-                        name: item.file.name,
-                        fullUrl: `/uploads/${targetFolderDateStr}/${encodeURIComponent(item.file.name)}`
-                    });
-                }
-            }
-
-            // 7. ĐIỀN DỮ LIỆU VÀO FORM CMS
-            logStatus('Đang điền Tiêu đề, Loại bài viết, Ngày đăng, Ảnh đại diện, Nội dung và File đính kèm vào Form...', 'info');
-
-            // Tự động kiểm tra và chọn Loại bài viết
-            await autoSelectArticleType();
-
-            // Tiêu đề
-            setTitleAndTriggerAlias(finalTitle);
-
-            // Ngày đăng
-            setPublishDateToForm(pubDateResult);
-
-            // Khối tài liệu đính kèm với link thật thuộc đúng thư mục ngày đăng
-            let fullContentHtml = aiResult.contentHtml;
-            let attachmentsHtml = `
-                <p>&nbsp;</p>
-                <div style="margin-top: 25px; padding: 15px 18px; background-color: #f8fafc; border: 1px solid #cbd5e1; border-left: 4px solid #0078d4; border-radius: 6px;">
-                    <div style="font-weight: 700; color: #0078d4; font-size: 14px; margin-bottom: 10px; text-transform: uppercase;">
-                        📁 Tài liệu đính kèm:
-                    </div>
-                    <ul style="margin: 0; padding-left: 20px; font-size: 13.5px; line-height: 1.8;">
-                        ${uploadedAttachments.map(item => `
-                            <li>
-                                <a href="${item.fullUrl}" target="_blank" style="color: #0284c7; font-weight: 600; text-decoration: underline;">
-                                    ${item.name.toLowerCase().endsWith('.pdf') ? '📄' : '📎'} ${item.name}
-                                </a>
-                            </li>
-                        `).join('')}
-                    </ul>
-                </div>
-            `;
-            fullContentHtml += attachmentsHtml;
-
-            // Nạp CKEditor
-            setEditorContent(fullContentHtml);
-
-            // Nạp Ảnh đại diện thật vào Form
-            const finalAvatarUrl = uploadedCover ? (uploadedCover.url || uploadedCover.fullUrl) : (coverImageBlob ? URL.createObjectURL(coverImageBlob) : '');
-            const finalAvatarFullUrl = uploadedCover ? uploadedCover.fullUrl : finalAvatarUrl;
-            handleAvatarImageInjection(coverImageBlob, finalAvatarUrl, finalAvatarFullUrl);
-
-            // Ghi nhận số hiệu và bài viết vào lịch sử trình duyệt để kiểm tra trùng lặp các lần sau
-            recordPublishedDocument(cleanDocCode, finalTitle, geminiFiles[0].file.name);
-
-            logStatus(`🎉 ĐÃ HOÀN TẤT! Toàn bộ file đã lưu vào thư mục "${targetFolderDateStr}" và điền xong dữ liệu vào Form.`, 'success');
-
-            setTimeout(() => {
-                hideModal();
-            }, 1200);
-
-        } catch (err) {
-            console.error('Lỗi quy trình:', err);
-            logStatus('Lỗi: ' + err.message, 'error');
-        } finally {
-            startProcessBtn.disabled = false;
-            startProcessBtn.textContent = '🚀 Bắt đầu Phân tích AI & Điền vào Form';
+        } catch (e) { }
+        const ta = doc.getElementById(editorId + 'ContentHiddenTextarea');
+        let rawVal = ta ? (ta.value || '') : '';
+        if (rawVal && (rawVal.includes('%3c') || rawVal.includes('%3C'))) {
+            try { rawVal = decodeURIComponent(rawVal); } catch (e) { }
         }
-    };
+        return rawVal;
+    }
+
+    function setRadEditorHtml(win, doc, editorId, html) {
+        let applied = false;
+        try {
+            if (win && typeof win.$find === 'function') {
+                const ed = win.$find(editorId);
+                if (ed && typeof ed.set_html === 'function') {
+                    ed.set_html(html);
+                    applied = true;
+                }
+            }
+        } catch (e) { }
+
+        const ta = doc.getElementById(editorId + 'ContentHiddenTextarea');
+        if (ta) {
+            ta.value = html;
+        }
+        if (!applied) {
+            const contentDiv = doc.getElementById(editorId + '_contentDiv');
+            if (contentDiv) contentDiv.innerHTML = html;
+        }
+    }
+
+    /**
+     * Upload file trực tiếp qua cơ chế native của cổng mới (#fupEditor + __doPostBack)
+     * Chạy từ cửa sổ cha nên KHÔNG bị ngắt khi iframe thực hiện Full PostBack!
+     */
+    async function uploadFilesViaNativePostBack(iframe, files, uploadType, logFn) {
+        if (!files || files.length === 0) return;
+
+        const win = iframe.contentWindow;
+        const doc = iframe.contentDocument || win.document;
+        const fup = doc.getElementById('fupEditor');
+
+        if (!fup) {
+            throw new Error('Không tìm thấy input #fupEditor trong form để upload file.');
+        }
+
+        const dt = new DataTransfer();
+        files.forEach(f => dt.items.add(f));
+        fup.files = dt.files;
+
+        win.editor_file_type = uploadType;
+
+        if (uploadType !== 'AvatarImage') {
+            // Đặt sẵn marker @#cursorContent trực tiếp vào editContent để server luôn tìm thấy vị trí chèn link,
+            // tránh lỗi pasteHtml() khi RadEditor chưa từng được click focus trước đó
+            setRadEditorHtml(win, doc, 'ctrlAI9_fvArticle_editContent', '<p>@#cursorContent</p>');
+            win.editor_global = null;
+        }
+
+        logFn(`Đang tải ${files.length} tệp (${uploadType}) lên máy chủ qua hệ thống...`, 'info');
+        const waitReload = waitForIframeLoad(iframe, 45000);
+
+        if (typeof win.__doPostBack === 'function') {
+            win.__doPostBack('ctrlAI9$lnkUploadFileEditor', uploadType);
+        } else if (typeof win.uploadFileInEditor === 'function') {
+            win.uploadFileInEditor();
+        } else {
+            throw new Error('Không tìm thấy hàm uploadFileInEditor hoặc __doPostBack trong iframe.');
+        }
+
+        await waitReload;
+    }
+
+    function setRadDate(win, doc, controlId, dateObj) {
+        if (!dateObj || isNaN(dateObj.getTime())) return;
+        try {
+            if (win && typeof win.$find === 'function') {
+                const picker = win.$find(controlId);
+                if (picker && typeof picker.set_selectedDate === 'function') {
+                    // Dùng Date constructor của iframe để tránh lỗi khác context (cross-frame instanceof Date)
+                    const frameDate = new win.Date(dateObj.getTime());
+                    picker.set_selectedDate(frameDate);
+                    return;
+                }
+            }
+        } catch (e) { }
+
+        const inputEl = doc.getElementById(controlId + '_dateInput');
+        if (inputEl) {
+            const dStr = `${String(dateObj.getDate()).padStart(2, '0')}/${String(dateObj.getMonth() + 1).padStart(2, '0')}/${dateObj.getFullYear()}`;
+            inputEl.value = dStr;
+            inputEl.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+    }
+
+    function selectCategoryInTree(win, doc, categoryTextList) {
+        if (!categoryTextList || categoryTextList.length === 0) return [];
+        const matchedNames = [];
+        const targetsNorm = categoryTextList.map(t => normalizeVn(t)).filter(Boolean);
+        if (targetsNorm.length === 0) return [];
+
+        const treeEl = doc.getElementById('ctrlAI9_fvArticle_trvArticleCategory');
+        if (!treeEl) return [];
+
+        const nodeSpans = treeEl.querySelectorAll('li.rtLI span.rtIn');
+        nodeSpans.forEach(span => {
+            const labelNorm = normalizeVn(span.textContent || '');
+            if (!labelNorm) return;
+            const isMatch = targetsNorm.some(t => labelNorm === t || labelNorm.includes(t));
+            if (isMatch) {
+                const li = span.closest('li.rtLI');
+                const chk = li ? li.querySelector('input.rtChk[type="checkbox"]') : null;
+                if (chk && !chk.checked) {
+                    chk.click();
+                    matchedNames.push((span.textContent || '').trim());
+                } else if (chk && chk.checked) {
+                    matchedNames.push((span.textContent || '').trim());
+                }
+            }
+        });
+        return matchedNames;
+    }
 
     // ==========================================
-    // 7. GỌI GEMINI VỚI PROMPT THEO URL
+    // 7. GỌI GEMINI AI (MULTI-KEY & MULTI-MODEL FALLBACK)
     // ==========================================
-    async function callGeminiAIWithRoutePrompt(extractedText, filename, base64CoverImage, apiKeys) {
-        let templatePrompt = getPromptForCurrentUrl();
+    async function callGeminiAI(extractedText, filename, base64CoverImage, promptKey, apiKeys) {
+        let templatePrompt = gmGet('CUSTOM_PROMPT_' + promptKey, null) || DEFAULT_PROMPTS[promptKey] || DEFAULT_PROMPTS['default'];
         templatePrompt = templatePrompt
-            .replace('{filename}', filename)
-            .replace('{extractedText}', extractedText || 'Văn bản dạng hình ảnh scan.');
+            .replace(/\{filename\}/g, filename || '')
+            .replace(/\{extractedText\}/g, extractedText || 'Văn bản dạng hình ảnh scan.');
 
         const parts = [{ text: templatePrompt }];
-
         if (base64CoverImage) {
             parts.push({
                 inlineData: {
-                    mimeType: "image/jpeg",
+                    mimeType: 'image/jpeg',
                     data: base64CoverImage
                 }
             });
         }
 
-        let userSelectedModel = GM_getValue('GEMINI_MODEL', 'gemini-3.1-flash-lite');
-        const deprecatedModels = ['gemini-1.5-flash', 'gemini-1.5-pro', 'gemini-2.0-flash', 'gemini-2.0-flash-lite', 'gemini-3.5-flash', 'gemini-3.7-flash'];
-        if (!userSelectedModel || deprecatedModels.includes(userSelectedModel)) {
-            userSelectedModel = 'gemini-3.1-flash-lite';
-            GM_setValue('GEMINI_MODEL', userSelectedModel);
-        }
-
-        // Chuỗi Fallback Model: nếu model đầu tiên gặp lỗi sẽ tự động chuyển sang model kế tiếp
-        const candidateModels = [userSelectedModel, 'gemini-3.1-flash-lite', 'gemini-2.5-flash', 'gemini-3.6-flash', 'gemini-2.5-pro'];
-        const uniqueModels = Array.from(new Set(candidateModels));
-
-        const keysPool = Array.isArray(apiKeys) && apiKeys.length > 0 ? apiKeys : getApiKeyList();
-        if (keysPool.length === 0) {
-            throw new Error('Chưa có Gemini API Key! Vui lòng nhập ít nhất 1 Key vào tab "⚙ Cấu hình AI".');
-        }
+        let userSelectedModel = gmGet('GEMINI_MODEL', 'gemini-3.1-flash-lite');
+        const candidateModels = [userSelectedModel, 'gemini-3.1-flash-lite', 'gemini-2.5-flash', 'gemini-2.5-pro'];
+        const uniqueModels = Array.from(new Set(candidateModels.filter(Boolean)));
 
         let lastError = null;
-
-        // Ma trận Xoay Vòng: Duyệt qua từng Key trong Kho -> Thử qua từng Model
-        for (let kIdx = 0; kIdx < keysPool.length; kIdx++) {
-            const currentApiKey = keysPool[kIdx];
-            const keyDisplay = `Key #${kIdx + 1} (...${currentApiKey.slice(-4)})`;
-
+        for (let kIdx = 0; kIdx < apiKeys.length; kIdx++) {
+            const currentApiKey = apiKeys[kIdx];
             for (const model of uniqueModels) {
                 try {
-                    const res = await new Promise((resolve, reject) => {
+                    const result = await new Promise((resolve, reject) => {
                         const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${currentApiKey}`;
-                        GM_xmlhttpRequest({
-                            method: 'POST',
-                            url: url,
-                            headers: { 'Content-Type': 'application/json' },
-                            data: JSON.stringify({
-                                contents: [{ parts: parts }],
-                                generationConfig: {
-                                    temperature: 0.2,
-                                    responseMimeType: "application/json",
-                                    responseSchema: {
-                                        type: "OBJECT",
-                                        properties: {
-                                            documentCode: { type: "STRING" },
-                                            documentDate: { type: "STRING" },
-                                            issuerLevel: { type: "STRING" },
-                                            title: { type: "STRING" },
-                                            contentHtml: { type: "STRING" }
-                                        },
-                                        required: ["title", "contentHtml"]
-                                    }
+                        const payload = JSON.stringify({
+                            contents: [{ parts }],
+                            generationConfig: {
+                                temperature: 0.2,
+                                responseMimeType: 'application/json',
+                                responseSchema: {
+                                    type: 'OBJECT',
+                                    properties: {
+                                        documentCode: { type: 'STRING' },
+                                        documentDate: { type: 'STRING' },
+                                        issuerLevel: { type: 'STRING' },
+                                        title: { type: 'STRING' },
+                                        summaryText: { type: 'STRING' },
+                                        contentHtml: { type: 'STRING' }
+                                    },
+                                    required: ['title', 'contentHtml']
                                 }
-                            }),
-                            onload: function (response) {
-                                if (response.status >= 200 && response.status < 300) {
-                                    try {
-                                        const resJson = JSON.parse(response.responseText);
-                                        const text = resJson.candidates[0].content.parts[0].text;
-
-                                        // 1. Thử parse trực tiếp
-                                        try {
-                                            const parsed = JSON.parse(text);
-                                            if (parsed && (parsed.title || parsed.Title)) {
-                                                resolve({
-                                                    documentCode: parsed.documentCode || parsed.DocumentCode || '',
-                                                    documentDate: parsed.documentDate || parsed.DocumentDate || '',
-                                                    issuerLevel: parsed.issuerLevel || parsed.IssuerLevel || '',
-                                                    title: parsed.title || parsed.Title || '',
-                                                    contentHtml: parsed.contentHtml || parsed.ContentHtml || parsed.content || ''
-                                                });
-                                                return;
-                                            }
-                                        } catch (e) { }
-
-                                        // 2. Xử lý làm sạch chuỗi JSON
-                                        let cleanText = text.replace(/```json/gi, '').replace(/```/g, '').trim();
-                                        const firstBrace = cleanText.indexOf('{');
-                                        const lastBrace = cleanText.lastIndexOf('}');
-                                        if (firstBrace !== -1 && lastBrace !== -1) {
-                                            cleanText = cleanText.substring(firstBrace, lastBrace + 1);
-                                        }
-
-                                        try {
-                                            const parsed = JSON.parse(cleanText);
-                                            if (parsed && (parsed.title || parsed.Title)) {
-                                                resolve({
-                                                    documentCode: parsed.documentCode || parsed.DocumentCode || '',
-                                                    documentDate: parsed.documentDate || parsed.DocumentDate || '',
-                                                    issuerLevel: parsed.issuerLevel || parsed.IssuerLevel || '',
-                                                    title: parsed.title || parsed.Title || '',
-                                                    contentHtml: parsed.contentHtml || parsed.ContentHtml || parsed.content || ''
-                                                });
-                                                return;
-                                            }
-                                        } catch (e) { }
-
-                                        // 3. Fallback: Dùng Regex trích xuất độc lập title và contentHtml
-                                        const titleMatch = cleanText.match(/"(?:title|Title)"\s*:\s*"((?:[^"\\]|\\.)*)"/s);
-                                        const codeMatch = cleanText.match(/"(?:documentCode|DocumentCode)"\s*:\s*"((?:[^"\\]|\\.)*)"/s);
-                                        const dateMatch = cleanText.match(/"(?:documentDate|DocumentDate)"\s*:\s*"((?:[^"\\]|\\.)*)"/s);
-                                        const issuerMatch = cleanText.match(/"(?:issuerLevel|IssuerLevel)"\s*:\s*"((?:[^"\\]|\\.)*)"/s);
-                                        let contentMatch = cleanText.match(/"(?:contentHtml|ContentHtml|content)"\s*:\s*"((?:[^"\\]|\\.)*)"/s);
-
-                                        if (!contentMatch) {
-                                            const contentStart = cleanText.indexOf('"contentHtml"') !== -1 ? cleanText.indexOf('"contentHtml"') : cleanText.indexOf('"content"');
-                                            if (contentStart !== -1) {
-                                                const valStart = cleanText.indexOf('"', contentStart + 13) + 1;
-                                                const valEnd = cleanText.lastIndexOf('"');
-                                                if (valStart > 0 && valEnd > valStart) {
-                                                    contentMatch = [null, cleanText.substring(valStart, valEnd)];
-                                                }
-                                            }
-                                        }
-
-                                        if (titleMatch && titleMatch[1]) {
-                                            const unescapedTitle = titleMatch[1].replace(/\\"/g, '"').replace(/\\n/g, ' ').replace(/\\\\/g, '\\');
-                                            const unescapedCode = codeMatch ? codeMatch[1].replace(/\\"/g, '"').replace(/\\\\/g, '\\') : '';
-                                            const unescapedDate = dateMatch ? dateMatch[1].replace(/\\"/g, '"').trim() : '';
-                                            const unescapedIssuer = issuerMatch ? issuerMatch[1].replace(/\\"/g, '"').trim() : '';
-                                            const unescapedContent = contentMatch ? contentMatch[1].replace(/\\"/g, '"').replace(/\\n/g, '\n').replace(/\\t/g, '\t').replace(/\\\\/g, '\\') : '';
-                                            resolve({
-                                                documentCode: unescapedCode,
-                                                documentDate: unescapedDate,
-                                                issuerLevel: unescapedIssuer,
-                                                title: unescapedTitle,
-                                                contentHtml: unescapedContent
-                                            });
-                                            return;
-                                        }
-
-                                        reject(new Error('Không thể bóc tách Tiêu đề & Nội dung từ AI.'));
-                                    } catch (e) {
-                                        reject(new Error('Lỗi parse kết quả Gemini: ' + e.message));
-                                    }
-                                } else {
-                                    reject(new Error(`Lỗi Gemini API (${response.status}) [${keyDisplay} - ${model}]: ${response.responseText}`));
-                                }
-                            },
-                            onerror: function (err) {
-                                reject(new Error(`Lỗi kết nối mạng tới Gemini API [${keyDisplay}]`));
                             }
                         });
-                    });
 
-                    // Thành công trả về kết quả ngay
-                    return res;
-                } catch (err) {
-                    console.warn(`Thử [${keyDisplay} - ${model}] thất bại:`, err.message);
-                    lastError = err;
-                    // Nếu lỗi do 429 Quota hoặc 403 Forbidden của Key này -> chuyển sang Key tiếp theo trong kho
-                    if (err.message.includes('429') || err.message.includes('403') || err.message.includes('RESOURCE_EXHAUSTED')) {
-                        logStatus(`⚠️ ${keyDisplay} hết quota (429), đang tự động chuyển sang Key tiếp theo...`, 'info');
-                        break; // Thoát vòng lặp model để thử Key kế tiếp
-                    }
-                    if (err.message.includes('404') || err.message.includes('NOT_FOUND')) {
-                        logStatus(`⚠️ Model ${model} không khả dụng trên ${keyDisplay}, đang thử model tiếp theo...`, 'info');
-                    }
-                }
-            }
-        }
-
-        throw lastError || new Error('Tất cả các API Key và Model Gemini trong kho đều không phản hồi.');
-    }
-
-    // ==========================================
-    // 8. HELPERS ĐIỀN FORM VÀ EDITOR
-    // ==========================================
-    /**
-     * Helper dùng chung: Đồng bộ giá trị vào Angular Ivy (Angular 2 - 19+)
-     * Tự động quét component, FormControl và kích hoạt Change Detection
-     */
-    function syncToAngularIvy(nodeOrSelector, updater) {
-        const realNg = pageWin.ng || window.ng;
-        if (!realNg) return;
-        try {
-            const nodes = typeof nodeOrSelector === 'string'
-                ? Array.from(document.querySelectorAll(nodeOrSelector))
-                : (nodeOrSelector instanceof NodeList || Array.isArray(nodeOrSelector) ? Array.from(nodeOrSelector) : [nodeOrSelector]);
-
-            nodes.forEach(node => {
-                if (!node || (node.closest && node.closest('#da-modal, .da-auto-wrapper'))) return;
-                try {
-                    const comp = (realNg.getComponent && realNg.getComponent(node)) ||
-                        (realNg.getOwningComponent && realNg.getOwningComponent(node)) ||
-                        (realNg.getContext && realNg.getContext(node));
-                    if (comp) {
-                        const changed = updater(comp, realNg);
-                        if (changed) {
-                            if (comp.cd) {
-                                if (comp.cd.detectChanges) comp.cd.detectChanges();
-                                if (comp.cd.markForCheck) comp.cd.markForCheck();
-                            }
-                            if (comp.cdr) {
-                                if (comp.cdr.detectChanges) comp.cdr.detectChanges();
-                                if (comp.cdr.markForCheck) comp.cdr.markForCheck();
-                            }
-                            if (realNg.applyChanges) realNg.applyChanges(comp);
-                        }
-                    }
-                } catch (e) { }
-            });
-        } catch (e) { }
-    }
-
-    /**
-     * Helper dùng chung: Đồng bộ giá trị vào AngularJS Scope (1.x)
-     */
-    function syncToAngularJs(nodeOrSelector, updater) {
-        const realAngular = pageWin.angular || window.angular;
-        if (!realAngular) return;
-        try {
-            const nodes = typeof nodeOrSelector === 'string'
-                ? Array.from(document.querySelectorAll(nodeOrSelector))
-                : (nodeOrSelector instanceof NodeList || Array.isArray(nodeOrSelector) ? Array.from(nodeOrSelector) : [nodeOrSelector]);
-
-            nodes.forEach(el => {
-                if (!el || (el.closest && el.closest('#da-modal, .da-auto-wrapper'))) return;
-                try {
-                    const scope = realAngular.element(el).scope();
-                    if (scope) {
-                        const changed = updater(scope);
-                        if (changed !== false) {
-                            try { scope.$applyAsync(); } catch (e) { }
-                        }
-                    }
-                } catch (e) { }
-            });
-        } catch (e) { }
-    }
-
-    /**
-     * Helper thực thi lặp lại theo danh sách độ trễ (nhịp thời gian)
-     */
-    function runWithRetries(fn, delays = [0, 300, 800, 1500]) {
-        if (typeof fn !== 'function') return;
-        delays.forEach(d => {
-            if (d === 0) {
-                try { fn(); } catch (e) { }
-            } else {
-                setTimeout(() => {
-                    try { fn(); } catch (e) { }
-                }, d);
-            }
-        });
-    }
-
-    /**
-     * Helper dùng chung: Đồng bộ 1 hoặc nhiều trường dữ liệu vào cả Angular Ivy (2 - 19+) và AngularJS Scope (1.x)
-     * Tự động xử lý FormControl (markAsDirty, markAsTouched, updateValueAndValidity), Dropdown ng-select, PrimeNG Calendar
-     */
-    function syncFormFieldValue(nodeOrSelector, fieldNames, value, options = {}) {
-        const fields = Array.isArray(fieldNames) ? fieldNames : [fieldNames];
-
-        // 1. Đồng bộ Angular Ivy (Angular 2 - 19+)
-        syncToAngularIvy(nodeOrSelector, comp => {
-            let changed = false;
-            fields.forEach(f => {
-                if (f in comp) { comp[f] = value; changed = true; }
-                if (comp.item && f in comp.item) { comp.item[f] = value; changed = true; }
-                if (comp.model && f in comp.model) { comp.model[f] = value; changed = true; }
-                if (comp.form && comp.form.controls && comp.form.controls[f]) {
-                    const ctrl = comp.form.controls[f];
-                    if (ctrl.setValue) ctrl.setValue(value);
-                    if (ctrl.markAsDirty) ctrl.markAsDirty();
-                    if (ctrl.markAsTouched) ctrl.markAsTouched();
-                    if (ctrl.updateValueAndValidity) ctrl.updateValueAndValidity();
-                    changed = true;
-                }
-            });
-
-            // Hỗ trợ Component Dropdown (ng-select / p-dropdown)
-            if (options.isSelect) {
-                if (comp.itemsList && comp.itemsList.items && comp.itemsList.items.length > 0) {
-                    const found = comp.itemsList.items.find(it => (it.value && (it.value.Id === value || it.value.id === value || it.value === value)) || (it.label && options.selectItemLabel && it.label === options.selectItemLabel)) || comp.itemsList.items[0];
-                    if (found && comp.select) { comp.select(found); changed = true; }
-                }
-                if (comp.writeValue) { comp.writeValue(value); changed = true; }
-            }
-
-            // Hỗ trợ PrimeNG Calendar
-            if (options.isDate && options.dateObj) {
-                if (comp.writeValue) { comp.writeValue(options.dateObj); changed = true; }
-                if (comp.updateModel) { comp.updateModel(options.dateObj); changed = true; }
-            }
-
-            if (comp.form) {
-                if (comp.form.markAsDirty) comp.form.markAsDirty();
-                if (comp.form.markAsTouched) comp.form.markAsTouched();
-                if (comp.form.updateValueAndValidity) comp.form.updateValueAndValidity();
-            }
-            return changed;
-        });
-
-        // 2. Đồng bộ AngularJS Scope (1.x)
-        syncToAngularJs(nodeOrSelector, scope => {
-            fields.forEach(f => {
-                if (scope.model) scope.model[f] = value;
-                if (scope.item) scope.item[f] = value;
-            });
-        });
-    }
-
-    function setNativeInputValue(element, value) {
-        if (!element) return;
-        try {
-            element.value = value;
-        } catch (e) { }
-        try {
-            const proto = Object.getPrototypeOf(element);
-            const valueSetter = Object.getOwnPropertyDescriptor(proto, 'value')?.set || Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
-            if (valueSetter) {
-                valueSetter.call(element, value);
-            }
-        } catch (e) { }
-
-        element.dispatchEvent(new Event('input', { bubbles: true }));
-        element.dispatchEvent(new Event('change', { bubbles: true }));
-        element.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: ' ' }));
-        element.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: ' ' }));
-        element.dispatchEvent(new Event('blur', { bubbles: true }));
-    }
-
-    function setTitleAndTriggerAlias(titleText) {
-        if (!titleText) return;
-        currentArticleTitleText = titleText; // Lưu tiêu đề để tự động tiêm vào request khi bấm Lưu thay đổi
-
-        const applyTitleToForm = () => {
-            const matchedInputs = new Set();
-
-            // Cách 1: Tìm theo Placeholder "Tiêu đề" / "Title"
-            document.querySelectorAll('input, textarea').forEach(inp => {
-                if (inp.closest('#da-modal, .da-auto-wrapper')) return;
-                const p = (inp.getAttribute('placeholder') || '').toLowerCase();
-                if (p.includes('tiêu đề') || p.includes('title')) {
-                    matchedInputs.add(inp);
-                }
-            });
-
-            // Cách 2: Tìm theo Thuộc tính (name, id, formcontrolname, ng-model)
-            document.querySelectorAll('input[formcontrolname*="title" i], input[formcontrolname*="name" i], input[name*="title" i], input[id*="title" i], input[id*="tieude" i], input[ng-model*="Title"], input[ng-model*="title"]').forEach(inp => {
-                if (!inp.closest('#da-modal, .da-auto-wrapper')) matchedInputs.add(inp);
-            });
-
-            // Cách 3: Tìm qua thẻ <label> chứa chữ "Tiêu đề"
-            document.querySelectorAll('label, span, div, b, strong').forEach(lbl => {
-                if (lbl.closest('#da-modal, .da-auto-wrapper')) return;
-                const txt = lbl.textContent.trim().toLowerCase();
-                if (txt.startsWith('tiêu đề') || txt === 'tiêu đề (*)' || txt === 'tiêu đề' || txt === 'title (*)') {
-                    const container = lbl.closest('.form-group, .form-item, .row, div') || lbl.parentElement;
-                    if (container) {
-                        const inp = container.querySelector('input[type="text"], input:not([type]), textarea');
-                        if (inp && !inp.closest('#da-modal, .da-auto-wrapper')) matchedInputs.add(inp);
-                    }
-                }
-            });
-
-            // Cách 4: Lấy ô input text nằm ngay phía trên CKEditor
-            if (matchedInputs.size === 0) {
-                const cke = document.querySelector('.cke, ckeditor, #cke_Content, #cke_content');
-                if (cke) {
-                    const allInputsBefore = Array.from(document.querySelectorAll('input[type="text"], input:not([type])')).filter(inp => {
-                        return !inp.closest('#da-modal, .da-auto-wrapper') && (inp.compareDocumentPosition(cke) & Node.DOCUMENT_POSITION_FOLLOWING);
-                    });
-                    if (allInputsBefore.length > 0) {
-                        matchedInputs.add(allInputsBefore[allInputsBefore.length - 1]);
-                    }
-                }
-            }
-
-            matchedInputs.forEach(inp => {
-                setNativeInputValue(inp, titleText);
-                syncFormFieldValue(inp, ['Title', 'title', 'Name', 'name'], titleText);
-            });
-        };
-
-        const applyAliasToForm = () => {
-            const slug = generateSlug(titleText);
-            if (!slug) return;
-            const aliasInputs = new Set();
-            document.querySelectorAll('input[formcontrolname*="alias" i], input[name*="alias" i], input[id*="alias" i], input[placeholder*="alias" i], input[placeholder*="đường dẫn" i], input[placeholder*="slug" i]').forEach(inp => {
-                if (!inp.closest('#da-modal, .da-auto-wrapper')) aliasInputs.add(inp);
-            });
-
-            aliasInputs.forEach(inp => {
-                if (!inp.value || inp.value.trim() === '') {
-                    setNativeInputValue(inp, slug);
-                    syncFormFieldValue(inp, ['Alias', 'alias'], slug);
-                }
-            });
-        };
-
-        runWithRetries(() => {
-            applyTitleToForm();
-            applyAliasToForm();
-        }, [0, 300, 800, 1500]);
-    }
-
-    function setEditorContent(html) {
-        currentEditorContentHtml = html; // Lưu nội dung để tự động tiêm vào request khi bấm Lưu thay đổi
-
-        const populateAllEditors = () => {
-            // 1. Đồng bộ qua CKEDITOR API toàn cục trên Page Context
-            const realCKEDITOR = pageWin.CKEDITOR || window.CKEDITOR;
-            let hasCkInstance = false;
-            if (realCKEDITOR && realCKEDITOR.instances) {
-                for (const key in realCKEDITOR.instances) {
-                    const inst = realCKEDITOR.instances[key];
-                    if (inst) {
-                        hasCkInstance = true;
-                        try {
-                            const doSet = () => {
+                        const handleResp = (status, text) => {
+                            if (status >= 200 && status < 300) {
                                 try {
-                                    inst.setData(html, function () {
-                                        try { inst.fire('change'); } catch (e) { }
-                                        try { inst.fire('dataReady'); } catch (e) { }
-                                        try { inst.fire('saveSnapshot'); } catch (e) { }
-                                        try { if (inst.updateElement) inst.updateElement(); } catch (e) { }
+                                    const resJson = JSON.parse(text);
+                                    const rawOut = resJson.candidates[0].content.parts[0].text;
+                                    const cleanJsonStr = rawOut.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
+                                    const parsed = JSON.parse(cleanJsonStr);
+                                    resolve({
+                                        documentCode: parsed.documentCode || '',
+                                        documentDate: parsed.documentDate || '',
+                                        issuerLevel: parsed.issuerLevel || '',
+                                        title: parsed.title || '',
+                                        summaryText: parsed.summaryText || '',
+                                        contentHtml: parsed.contentHtml || ''
                                     });
-                                } catch (e) { }
-                            };
-                            if (inst.status === 'ready') {
-                                doSet();
-                            } else if (inst.once) {
-                                inst.once('instanceReady', doSet);
-                            } else {
-                                doSet();
-                            }
-                        } catch (e) { }
-                    }
-                }
-            }
-
-            // 2. Chỉ fallback vào iframe body của CKEditor nếu chưa có instance chính thức
-            if (!hasCkInstance) {
-                const ckeIframes = document.querySelectorAll('.cke_wysiwyg_frame');
-                ckeIframes.forEach(ifr => {
-                    try {
-                        if (ifr.contentDocument && ifr.contentDocument.body) {
-                            ifr.contentDocument.body.innerHTML = html;
-                        }
-                    } catch (e) { }
-                });
-            }
-
-            // 3. Đồng bộ vào toàn bộ Textarea trên form
-            const textareas = document.querySelectorAll('textarea');
-            for (const ta of textareas) {
-                ta.value = html;
-                ta.dispatchEvent(new Event('input', { bubbles: true }));
-                ta.dispatchEvent(new Event('change', { bubbles: true }));
-                ta.dispatchEvent(new Event('blur', { bubbles: true }));
-            }
-        };
-
-        runWithRetries(populateAllEditors, [0, 300, 800]);
-
-        // 4. Đồng bộ vào Angular Ivy (Angular 2 - 19+) Form Controls & Validation
-        syncFormFieldValue('form, .modal, ckeditor, [formcontrolname], textarea, input', ['Content', 'content', 'Description', 'description', 'Detail', 'detail'], html);
-
-        // 5. Mở khóa nút "Lưu thay đổi" nếu bị Angular disable
-        setTimeout(() => {
-            const saveBtns = Array.from(document.querySelectorAll('button, a')).filter(b => b.textContent && b.textContent.includes('Lưu thay đổi'));
-            saveBtns.forEach(btn => {
-                btn.disabled = false;
-                btn.removeAttribute('disabled');
-                btn.classList.remove('disabled');
-            });
-        }, 300);
-    }
-
-    function handleAvatarImageInjection(blob, avatarUrl, avatarFullUrl) {
-        const previewUrl = avatarFullUrl || (blob ? URL.createObjectURL(blob) : avatarUrl);
-        const modelValue = avatarUrl || avatarFullUrl;
-        currentUploadedAvatarUrl = modelValue; // Ghi nhớ URL để tự động tiêm vào request khi bấm Lưu thay đổi
-
-        if (!previewUrl) return;
-
-        // 1. Cập nhật trực tiếp ô xem trước cạnh nút "Chọn hình ảnh"
-        const allButtons = Array.from(document.querySelectorAll('button, a, div'));
-        const selectImgBtn = allButtons.find(b => b.textContent && b.textContent.includes('Chọn hình'));
-
-        if (selectImgBtn) {
-            const sibling = selectImgBtn.nextElementSibling || selectImgBtn.previousElementSibling;
-            if (sibling && !sibling.closest('.cke, .cke_reset, ckeditor')) {
-                sibling.innerHTML = `<img src="${previewUrl}" style="width: 100%; height: 100%; object-fit: cover; border-radius: 4px; display: block;" />`;
-                sibling.style.backgroundImage = 'none';
-            }
-            const parent = selectImgBtn.parentElement;
-            if (parent) {
-                const nearImgs = Array.from(parent.querySelectorAll('img')).filter(img => !img.closest('.cke, .cke_reset, ckeditor'));
-                nearImgs.forEach(img => {
-                    img.src = previewUrl;
-                    img.setAttribute('src', previewUrl);
-                });
-            }
-        }
-
-        // Tìm các ảnh placeholder (chỉ ở ngoài CKEditor)
-        const nonCkeImgs = Array.from(document.querySelectorAll('img')).filter(img => !img.closest('.cke, .cke_reset, ckeditor, #da-modal'));
-        nonCkeImgs.forEach(img => {
-            const s = (img.src || '').toLowerCase();
-            const alt = (img.alt || '').toLowerCase();
-            if (s.includes('no-image') || s.includes('no_image') || s.includes('placeholder') || alt.includes('avatar') || alt.includes('ảnh')) {
-                img.src = previewUrl;
-                img.setAttribute('src', previewUrl);
-            }
-        });
-
-        // 2. Gán giá trị URL vào các input ẩn
-        const avatarInputs = document.querySelectorAll('input[ng-model*="Avatar" i], input[ng-model*="Image" i], input[name*="Avatar" i], input[name*="Image" i], input[id*="Avatar" i], input[id*="Image" i], input[formcontrolname*="Avatar" i], input[formcontrolname*="Image" i], input[formcontrolname*="Thumb" i]');
-        avatarInputs.forEach(inp => {
-            setNativeInputValue(inp, modelValue);
-        });
-
-        // 3. Đồng bộ vào Angular Ivy (Angular 2 - 19+) và AngularJS Scope (1.x)
-        syncFormFieldValue('form, .modal, [role="dialog"], .p-dialog, [formcontrolname], [formgroup], app-news-detail, app-them-moi', ['ImageUrl', 'imageUrl', 'Avatar', 'avatar', 'AvatarUrl', 'avatarUrl', 'Image', 'image', 'ThumbUrl', 'thumbUrl', 'Thumbnail', 'thumbnail'], modelValue);
-    }
-
-    async function autoSelectArticleType(targetTypeId) {
-        let typeIdToSelect = targetTypeId || currentArticleTypeId;
-
-        // Nếu chưa có ID loại bài viết, gọi API lấy danh sách loại tin theo route slug hiện tại
-        if (!typeIdToSelect) {
-            try {
-                const types = await fetchArticleTypesForCurrentCategory();
-                if (types && types.length > 0) {
-                    typeIdToSelect = types[0].Id;
-                    currentArticleTypeId = types[0].Id;
-                    currentArticleTypeName = types[0].Name;
-                }
-            } catch (e) { }
-        }
-
-        const applySelection = () => {
-            // 1. Quét các thẻ <select> trên form
-            const selects = Array.from(document.querySelectorAll('select')).filter(sel => !sel.closest('#da-modal, .da-auto-wrapper'));
-            selects.forEach(sel => {
-                const fcName = (sel.getAttribute('formcontrolname') || '').toLowerCase();
-                const selName = (sel.getAttribute('name') || '').toLowerCase();
-                const selId = (sel.getAttribute('id') || '').toLowerCase();
-                const ngModel = (sel.getAttribute('ng-model') || '').toLowerCase();
-                const parentGroup = sel.closest('.form-group, .form-item, .row, div');
-                const labelText = (parentGroup?.querySelector('label, span, b')?.textContent || '').toLowerCase();
-
-                const isArticleTypeSelect = fcName.includes('newtype') || fcName.includes('type') || selName.includes('newtype') || selName.includes('type') || selId.includes('type') || ngModel.includes('newtype') || ngModel.includes('type') || labelText.includes('loại bài viết') || labelText.includes('loại tin') || labelText.includes('chuyên mục') || labelText.includes('danh mục');
-
-                if (isArticleTypeSelect || selects.length === 1) {
-                    const options = Array.from(sel.options);
-                    if (options.length > 0) {
-                        let matchedOption = null;
-                        if (typeIdToSelect) {
-                            matchedOption = options.find(opt => opt.value === typeIdToSelect);
-                        }
-                        if (!matchedOption && currentArticleTypeName) {
-                            matchedOption = options.find(opt => opt.text && opt.text.trim().toLowerCase() === currentArticleTypeName.trim().toLowerCase());
-                        }
-                        if (!matchedOption) {
-                            // Chọn option đầu tiên hợp lệ (không phải placeholder rỗng/null/"0"/"?")
-                            matchedOption = options.find(opt => opt.value && opt.value !== '' && opt.value !== '0' && opt.value !== 'null' && !opt.text.toLowerCase().includes('chọn') && !opt.text.toLowerCase().includes('tất cả'));
-                        }
-
-                        if (matchedOption) {
-                            sel.value = matchedOption.value;
-                            sel.selectedIndex = matchedOption.index;
-                            if (!currentArticleTypeId) currentArticleTypeId = matchedOption.value;
-                            if (!currentArticleTypeName) currentArticleTypeName = matchedOption.text;
-
-                            sel.dispatchEvent(new Event('input', { bubbles: true }));
-                            sel.dispatchEvent(new Event('change', { bubbles: true }));
-                            sel.dispatchEvent(new Event('blur', { bubbles: true }));
-                        }
-                    }
-                }
-            });
-
-            // 2. Quét các thẻ <ng-select> (Custom Angular Dropdown)
-            const ngSelects = Array.from(document.querySelectorAll('ng-select, .ng-select')).filter(el => !el.closest('#da-modal, .da-auto-wrapper'));
-            ngSelects.forEach(ngEl => {
-                const parentGroup = ngEl.closest('.form-group, .form-item, .row, div');
-                const labelText = (parentGroup?.querySelector('label, span, b')?.textContent || '').toLowerCase();
-                const fcName = (ngEl.getAttribute('formcontrolname') || '').toLowerCase();
-
-                if (fcName.includes('newtype') || fcName.includes('type') || labelText.includes('loại bài viết') || labelText.includes('loại tin') || labelText.includes('chuyên mục') || ngSelects.length === 1) {
-                    // Nếu ng-select đang hiển thị placeholder/chưa có giá trị, thử click để mở danh sách
-                    const valContainer = ngEl.querySelector('.ng-value-container');
-                    const hasValue = ngEl.querySelector('.ng-value');
-                    if (valContainer && !hasValue) {
-                        const inputEl = ngEl.querySelector('input');
-                        if (inputEl) {
-                            inputEl.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
-                            inputEl.click();
-                            setTimeout(() => {
-                                const dropdownPanel = document.querySelector('.ng-dropdown-panel');
-                                if (dropdownPanel) {
-                                    const firstOpt = dropdownPanel.querySelector('.ng-option:not(.ng-option-disabled)');
-                                    if (firstOpt) firstOpt.click();
+                                } catch (parseErr) {
+                                    reject(new Error('Lỗi parse JSON từ Gemini: ' + parseErr.message));
                                 }
-                            }, 100);
+                            } else {
+                                reject(new Error(`HTTP ${status}: ${String(text || '').slice(0, 180)}`));
+                            }
+                        };
+
+                        if (typeof GM_xmlhttpRequest !== 'undefined') {
+                            GM_xmlhttpRequest({
+                                method: 'POST',
+                                url,
+                                headers: { 'Content-Type': 'application/json' },
+                                data: payload,
+                                timeout: 45000,
+                                onload: (r) => handleResp(r.status, r.responseText),
+                                onerror: () => reject(new Error('Lỗi mạng khi gọi Gemini API')),
+                                ontimeout: () => reject(new Error('Hết thời gian chờ Gemini API'))
+                            });
+                        } else {
+                            fetch(url, {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: payload
+                            })
+                                .then(async r => handleResp(r.status, await r.text()))
+                                .catch(reject);
                         }
-                    }
+                    });
+                    return result;
+                } catch (err) {
+                    lastError = err;
                 }
-            });
-
-            // 3. Đồng bộ vào Angular Ivy & AngularJS Scope
-            const finalId = typeIdToSelect || currentArticleTypeId;
-            if (finalId) {
-                syncFormFieldValue('form, .modal, [formcontrolname], select, ng-select, .ng-select, p-dropdown, .p-dropdown', ['NewTypeId', 'newTypeId', 'TypeId', 'typeId', 'LoaiTinTucId', 'loaiTinTucId', 'NewsTypeId'], finalId, { isSelect: true, selectItemLabel: currentArticleTypeName });
             }
+        }
+        throw lastError || new Error('Tất cả Gemini API Key / Model đều thất bại.');
+    }
+
+    // ==========================================
+    // 8. KHỞI TẠO GIAO DIỆN & LUỒNG TƯƠNG TÁC CHÍNH
+    // ==========================================
+    const wrapper = document.createElement('div');
+    wrapper.className = 'da-auto-wrapper';
+    wrapper.innerHTML = `<button type="button" class="da-floating-btn" id="da-open-modal-btn">✨ Tạo bài viết AI</button>`;
+    document.body.appendChild(wrapper);
+
+    const modalOverlay = document.createElement('div');
+    modalOverlay.className = 'da-modal-overlay';
+    modalOverlay.innerHTML = `
+        <div class="da-modal">
+            <div class="da-modal-header">
+                <div class="da-modal-title">✨ Trợ lý Đăng bài tự động — Cổng Đức An (ASP.NET)</div>
+                <button type="button" class="da-close-btn" id="da-close-modal-btn">&times;</button>
+            </div>
+            <div class="da-tabs">
+                <button type="button" class="da-tab-btn active" data-tab="main">📄 Tài liệu & Đăng bài</button>
+                <button type="button" class="da-tab-btn" data-tab="settings">⚙ Cấu hình AI & Form mặc định</button>
+            </div>
+            <div class="da-modal-body">
+                <!-- TAB 1 -->
+                <div id="da-tab-main">
+                    <div class="da-form-group" style="display: flex; gap: 10px; align-items: center;">
+                        <div style="flex: 1;">
+                            <label class="da-form-label">Chuyên mục / Mẫu Prompt AI:</label>
+                            <select id="da-prompt-select" class="da-select">
+                                ${Object.entries(PROMPT_LABELS).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}
+                            </select>
+                        </div>
+                        <div style="padding-top: 20px;">
+                            <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; cursor: pointer; font-weight: 600; color: #0f172a;">
+                                <input type="checkbox" id="da-chk-plus-one-day" ${isPlusOneDayForPublishDate ? 'checked' : ''}>
+                                +1 ngày (VB cấp Xã)
+                            </label>
+                        </div>
+                    </div>
+
+                    <div class="da-dropzone" id="da-dropzone">
+                        <div style="font-size: 24px; margin-bottom: 4px;">📂</div>
+                        <div style="font-weight: 600; color: #1e293b;">Kéo thả hoặc bấm để chọn nhiều file PDF / Word / Ảnh</div>
+                        <div style="font-size: 12px; color: #64748b; margin-top: 2px;">Hệ thống sẽ tạo ảnh bìa từ trang 1 PDF, đọc văn bản qua Gemini AI và tự upload lên Form</div>
+                        <input type="file" id="da-file-input" multiple accept=".pdf,.doc,.docx,.jpg,.jpeg,.png" style="display: none;">
+                    </div>
+
+                    <table class="da-file-list" id="da-file-table" style="display: none;">
+                        <thead>
+                            <tr>
+                                <th>Tên tệp</th>
+                                <th style="width: 75px;">Dung lượng</th>
+                                <th style="width: 85px; text-align: center;">Ảnh bìa</th>
+                                <th style="width: 85px; text-align: center;">Gửi AI</th>
+                                <th style="width: 45px; text-align: center;">Xóa</th>
+                            </tr>
+                        </thead>
+                        <tbody id="da-file-tbody"></tbody>
+                    </table>
+
+                    <div id="da-preview-area" style="display: none; align-items: center; gap: 12px; padding: 8px 12px; background: #f1f5f9; border-radius: 8px; margin-bottom: 12px;">
+                        <img id="da-cover-preview" style="width: 56px; height: 74px; object-fit: cover; border-radius: 4px; border: 1px solid #cbd5e1;" />
+                        <div id="da-preview-info" style="font-size: 12px; color: #334155; font-weight: 600;"></div>
+                    </div>
+
+                    <button type="button" class="da-btn-primary" id="da-start-process-btn">🚀 Bắt đầu Phân tích AI, Upload & Điền vào Form</button>
+                    <div class="da-status-box" id="da-status-box">Sẵn sàng. Hãy chọn tệp tin để bắt đầu.</div>
+                </div>
+
+                <!-- TAB 2 -->
+                <div id="da-tab-settings" style="display: none;">
+                    <div class="da-form-group">
+                        <label class="da-form-label">Kho Gemini API Keys (mỗi key 1 dòng hoặc cách nhau bằng dấu phẩy):</label>
+                        <textarea id="da-api-keys-input" class="da-textarea" rows="3" placeholder="AIzaSy..."></textarea>
+                    </div>
+                    <div class="da-form-group" style="display: flex; gap: 12px;">
+                        <div style="flex: 1;">
+                            <label class="da-form-label">Model AI ưu tiên:</label>
+                            <select id="da-model-select" class="da-select">
+                                <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite (Nhanh & chuẩn)</option>
+                                <option value="gemini-2.5-flash">gemini-2.5-flash</option>
+                                <option value="gemini-2.5-pro">gemini-2.5-pro</option>
+                            </select>
+                        </div>
+                        <div style="flex: 1;">
+                            <label class="da-form-label">Chất lượng ảnh bìa PDF:</label>
+                            <select id="da-cover-quality-select" class="da-select">
+                                <option value="fast">Nhanh & nhẹ (scale 1.25)</option>
+                                <option value="high">Nét cao (scale 2.0)</option>
+                            </select>
+                        </div>
+                    </div>
+
+                    <div class="da-form-group" style="padding: 10px 12px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px;">
+                        <label class="da-form-label" style="margin-bottom: 6px;">Tùy chọn tự động tick trên Form mới:</label>
+                        <div style="display: flex; gap: 14px; flex-wrap: wrap; font-size: 12.5px; margin-bottom: 8px;">
+                            <label style="cursor: pointer;"><input type="checkbox" id="da-opt-isnew"> Tin mới</label>
+                            <label style="cursor: pointer;"><input type="checkbox" id="da-opt-ishot"> Tin nổi bật</label>
+                            <label style="cursor: pointer;"><input type="checkbox" id="da-opt-approved"> Duyệt hiển thị</label>
+                            <label style="cursor: pointer;"><input type="checkbox" id="da-opt-auto-avatar"> Tự lấy ảnh từ chi tiết (nếu không upload bìa)</label>
+                        </div>
+                        <label class="da-form-label">Chuyên mục tự động tick theo tên (ngăn cách dấu phẩy, VD: Thông báo của UBND, Tin hoạt động của Xã):</label>
+                        <input type="text" id="da-default-categories-input" class="da-input" placeholder="VD: Tin hoạt động của Xã, Thông báo của UBND">
+                    </div>
+
+                    <div class="da-form-group">
+                        <label class="da-form-label">Tùy chỉnh Prompt cho mẫu đang chọn (<span id="da-editing-prompt-label" class="da-badge-info">default</span>):</label>
+                        <textarea id="da-custom-prompt-input" class="da-textarea" rows="5"></textarea>
+                    </div>
+                    <div style="display: flex; gap: 8px;">
+                        <button type="button" class="da-btn-primary" id="da-save-settings-btn" style="flex: 2;">💾 Lưu toàn bộ cấu hình</button>
+                        <button type="button" id="da-reset-prompt-btn" style="flex: 1; border: 1px solid #cbd5e1; border-radius: 8px; background: #f1f5f9; cursor: pointer; font-weight: 600;">↺ Khôi phục Prompt gốc</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    `;
+    document.body.appendChild(modalOverlay);
+
+    // State UI
+    let stagedFiles = [];
+    const statusBox = document.getElementById('da-status-box');
+    const fileInput = document.getElementById('da-file-input');
+    const dropzone = document.getElementById('da-dropzone');
+    const fileTable = document.getElementById('da-file-table');
+    const fileTbody = document.getElementById('da-file-tbody');
+    const startProcessBtn = document.getElementById('da-start-process-btn');
+    const promptSelect = document.getElementById('da-prompt-select');
+
+    function logStatus(msg, type = 'info') {
+        const colors = { info: '#334155', success: '#15803d', error: '#dc2626', warn: '#b45309' };
+        const icons = { info: 'ℹ️', success: '✅', error: '❌', warn: '⚠️' };
+        const time = new Date().toLocaleTimeString('vi-VN');
+        const line = document.createElement('div');
+        line.style.color = colors[type] || '#334155';
+        line.textContent = `[${time}] ${icons[type] || ''} ${msg}`;
+        statusBox.appendChild(line);
+        statusBox.scrollTop = statusBox.scrollHeight;
+    }
+
+    function renderFileList() {
+        if (stagedFiles.length === 0) {
+            fileTable.style.display = 'none';
+            fileTbody.innerHTML = '';
+            return;
+        }
+        fileTable.style.display = 'table';
+        fileTbody.innerHTML = stagedFiles.map((item, idx) => `
+            <tr>
+                <td style="word-break: break-all;">${escapeHtml(item.file.name)}</td>
+                <td>${(item.file.size / 1024).toFixed(1)} KB</td>
+                <td style="text-align: center;"><input type="radio" name="da-cover-radio" data-idx="${idx}" ${item.isCover ? 'checked' : ''}></td>
+                <td style="text-align: center;"><input type="checkbox" class="da-gemini-chk" data-idx="${idx}" ${item.sendToGemini ? 'checked' : ''}></td>
+                <td style="text-align: center;"><button type="button" class="da-remove-file" data-idx="${idx}" style="border:none;background:none;color:#dc2626;cursor:pointer;font-weight:700;">✕</button></td>
+            </tr>
+        `).join('');
+
+        fileTbody.querySelectorAll('input[name="da-cover-radio"]').forEach(r => {
+            r.onchange = () => {
+                const i = Number(r.getAttribute('data-idx'));
+                stagedFiles.forEach((f, idx) => { f.isCover = (idx === i); });
+            };
+        });
+        fileTbody.querySelectorAll('.da-gemini-chk').forEach(c => {
+            c.onchange = () => {
+                const i = Number(c.getAttribute('data-idx'));
+                stagedFiles[i].sendToGemini = c.checked;
+            };
+        });
+        fileTbody.querySelectorAll('.da-remove-file').forEach(b => {
+            b.onclick = () => {
+                const i = Number(b.getAttribute('data-idx'));
+                stagedFiles.splice(i, 1);
+                if (stagedFiles.length > 0 && !stagedFiles.some(f => f.isCover)) {
+                    stagedFiles[0].isCover = true;
+                }
+                renderFileList();
+            };
+        });
+    }
+
+    function addFiles(files) {
+        Array.from(files).forEach(file => {
+            const dup = checkDuplicateDocument(file.name);
+            if (dup) {
+                logStatus(`Cảnh báo: Tệp "${file.name}" trùng tên với bài đã tạo lúc ${new Date(dup.time).toLocaleString('vi-VN')}.`, 'warn');
+            }
+            const isPdfOrImg = /\.(pdf|jpe?g|png)$/i.test(file.name);
+            const hasCoverAlready = stagedFiles.some(f => f.isCover);
+            stagedFiles.push({
+                file,
+                isCover: !hasCoverAlready && isPdfOrImg,
+                sendToGemini: /\.pdf$/i.test(file.name)
+            });
+        });
+        if (stagedFiles.length > 0 && !stagedFiles.some(f => f.isCover)) {
+            stagedFiles[0].isCover = true;
+        }
+        if (stagedFiles.length > 0 && !stagedFiles.some(f => f.sendToGemini)) {
+            stagedFiles[0].sendToGemini = true;
+        }
+        renderFileList();
+    }
+
+    // Event bindings UI
+    document.getElementById('da-open-modal-btn').onclick = () => {
+        loadSettingsToUI();
+        modalOverlay.classList.add('show');
+    };
+    document.getElementById('da-close-modal-btn').onclick = () => modalOverlay.classList.remove('show');
+    modalOverlay.onclick = (e) => { if (e.target === modalOverlay) modalOverlay.classList.remove('show'); };
+
+    document.querySelectorAll('.da-tab-btn').forEach(btn => {
+        btn.onclick = () => {
+            document.querySelectorAll('.da-tab-btn').forEach(b => b.classList.remove('active'));
+            btn.classList.add('active');
+            const t = btn.getAttribute('data-tab');
+            document.getElementById('da-tab-main').style.display = (t === 'main') ? 'block' : 'none';
+            document.getElementById('da-tab-settings').style.display = (t === 'settings') ? 'block' : 'none';
+            if (t === 'settings') loadSettingsToUI();
         };
-
-        runWithRetries(applySelection, [0, 300, 800, 1500]);
-
-        if (currentArticleTypeName) {
-            logStatus(`Đã tự động chọn Loại bài viết: "${currentArticleTypeName}"`, 'success');
-        }
-    }
-
-    // ==========================================
-    // 9. XỬ LÝ NGÀY VĂN BẢN & NGÀY ĐĂNG (CÓ BIẾN BẬT/TẮT + 1 NGÀY)
-    // ==========================================
-    function extractDocumentDateFromText(text, filename = '') {
-        if (!text && !filename) return null;
-        const combined = `${text}\n${filename}`;
-
-        // 1. Ưu tiên tìm dạng có địa danh ban hành: "Đức An, ngày 06 tháng 09 năm 2026" hoặc "Lâm Đồng, ngày..."
-        const placePattern = /(?:[A-ZĐÀ-Ỹ][a-zà-ỹ\s]+,\s*)ngày\s*(\d{1,2})\s*(?:tháng|thang)\s*(\d{1,2})\s*(?:năm|nam)\s*(\d{4})/gi;
-        const placeMatches = Array.from(combined.matchAll(placePattern));
-        if (placeMatches.length > 0) {
-            const m = placeMatches[placeMatches.length - 1];
-            const d = parseInt(m[1], 10);
-            const month = parseInt(m[2], 10);
-            const y = parseInt(m[3], 10);
-            if (d >= 1 && d <= 31 && month >= 1 && month <= 12 && y >= 1990 && y <= 2100) {
-                return new Date(y, month - 1, d);
-            }
-        }
-
-        // 2. Dạng chuẩn văn bản hành chính: "ngày 06 tháng 09 năm 2026" (lấy kết quả cuối cùng ở phần chữ ký)
-        const vnPattern = /(?:ngày|ngay)\s*(\d{1,2})\s*(?:tháng|thang)\s*(\d{1,2})\s*(?:năm|nam)\s*(\d{4})/gi;
-        const allVnMatches = Array.from(combined.matchAll(vnPattern));
-        if (allVnMatches.length > 0) {
-            for (let i = allVnMatches.length - 1; i >= 0; i--) {
-                const m = allVnMatches[i];
-                const d = parseInt(m[1], 10);
-                const month = parseInt(m[2], 10);
-                const y = parseInt(m[3], 10);
-                if (d >= 1 && d <= 31 && month >= 1 && month <= 12 && y >= 1990 && y <= 2100) {
-                    return new Date(y, month - 1, d);
-                }
-            }
-        }
-
-        // 3. Dạng số DD/MM/YYYY hoặc DD-MM-YYYY (lấy từ dưới lên)
-        const dmyPattern = /\b([0-3]?\d)[\/\-\.]([0-1]?\d)[\/\-\.](20\d{2})\b/g;
-        const allDmyMatches = Array.from(combined.matchAll(dmyPattern));
-        if (allDmyMatches.length > 0) {
-            for (let i = allDmyMatches.length - 1; i >= 0; i--) {
-                const m = allDmyMatches[i];
-                const d = parseInt(m[1], 10);
-                const month = parseInt(m[2], 10);
-                const y = parseInt(m[3], 10);
-                if (d >= 1 && d <= 31 && month >= 1 && month <= 12 && y >= 1990 && y <= 2100) {
-                    return new Date(y, month - 1, d);
-                }
-            }
-        }
-
-        return null;
-    }
-
-    // Kiểm tra xem văn bản có thuộc phạm vi xã hay của Tỉnh/TW
-    function isCommuneLevelDocument(aiIssuerLevel, fullText = '', title = '', documentCode = '', filename = '') {
-        // 1. Phân loại từ Gemini AI (so khớp chính xác trước)
-        if (aiIssuerLevel) {
-            const lvl = aiIssuerLevel.toLowerCase().trim();
-            if (lvl === 'xa' || lvl === 'commune' || lvl === 'cap_xa' || lvl.includes('cấp xã') || lvl.includes('ubnd xã') || lvl.includes('hđnd xã')) return true;
-            if (lvl === 'tinh_tw' || lvl === 'tinh' || lvl === 'tw' || lvl === 'cap_tinh' || lvl.includes('cấp tỉnh') || lvl.includes('trung ương') || lvl.includes('tỉnh')) return false;
-        }
-
-        // 2. Phân loại theo Tiêu đề bài viết
-        const lowerTitle = (title || '').toLowerCase();
-        if (lowerTitle.includes('xã đức an ban hành') || lowerTitle.includes('ubnd xã đức an ban hành') || lowerTitle.includes('ubnd xã ban hành') || lowerTitle.includes('hđnd xã ban hành') || lowerTitle.includes('xã đức an')) {
-            return true;
-        }
-        if (lowerTitle.startsWith('lâm đồng ban hành') || lowerTitle.includes('ubnd tỉnh ban hành') || lowerTitle.includes('thủ tướng') || lowerTitle.includes('bộ tài chính') || lowerTitle.includes('chính phủ ban hành')) {
-            return false;
-        }
-
-        // 3. Phân loại theo Số hiệu văn bản
-        const lowerCode = (documentCode || '').toLowerCase();
-        if (lowerCode.includes('/ubnd-xda') || lowerCode.includes('/ubnd-xa') || lowerCode.includes('/hđnd-xa')) {
-            return true;
-        }
-        if (lowerCode.includes('/ubnd-vp') || lowerCode.includes('/ubnd-th') || lowerCode.includes('/ubnd-nv') || lowerCode.includes('/vp-ubnd')) {
-            return false;
-        }
-
-        // 4. Phân tích nội dung theo Header (1000 ký tự đầu) và Footer (1200 ký tự cuối)
-        // Tránh kiểm tra toàn văn vì phần "Căn cứ..." của cấp Xã thường trích dẫn Quyết định của UBND Tỉnh
-        const headerText = (fullText ? fullText.slice(0, 1000) : '').toLowerCase();
-        const footerText = (fullText ? fullText.slice(-1200) : '').toLowerCase();
-        const fileLow = (filename || '').toLowerCase();
-
-        // 4.1. Dấu hiệu cấp Xã ở Header (cơ quan ban hành) hoặc Footer (chữ ký)
-        const isCommuneInHeader = headerText.includes('xã đức an') || headerText.includes('ubnd xã đức an') || headerText.includes('hđnd xã đức an');
-        const isCommuneInFooter = footerText.includes('đức an, ngày') || footerText.includes('tm. ủy ban nhân dân xã') || (footerText.includes('chủ tịch') && footerText.includes('đức an'));
-        const isCommuneInFilename = fileLow.includes('xda') || fileLow.includes('duc an') || fileLow.includes('ducan');
-
-        if (isCommuneInHeader || isCommuneInFooter || isCommuneInFilename) {
-            return true;
-        }
-
-        // 4.2. Dấu hiệu cấp Tỉnh / TW ở Header hoặc Footer
-        const isHigherInHeader = headerText.includes('ủy ban nhân dân tỉnh lâm đồng') || headerText.includes('ubnd tỉnh lâm đồng') || headerText.includes('thủ tướng chính phủ') || headerText.includes('bộ tài chính') || headerText.includes('bộ giao thông');
-        const isHigherInFooter = footerText.includes('lâm đồng, ngày') || footerText.includes('hà nội, ngày');
-
-        if (isHigherInHeader || isHigherInFooter) {
-            return false;
-        }
-
-        // 4.3. Nếu không xác định rõ ở Header/Footer, kiểm tra từ khóa toàn văn
-        const fullLow = fullText.toLowerCase();
-        if (fullLow.includes('ubnd xã đức an') || fullLow.includes('đức an, ngày')) {
-            return true;
-        }
-
-        return false;
-    }
-
-    function parseDateString(str) {
-        if (!str) return null;
-        if (str instanceof Date && !isNaN(str.getTime())) return str;
-        if (typeof str !== 'string') return null;
-
-        const dmy = str.match(/(\d{1,2})[\/\-\.](\d{1,2})[\/\-\.](\d{4})/);
-        if (dmy) {
-            const d = parseInt(dmy[1], 10);
-            const m = parseInt(dmy[2], 10);
-            const y = parseInt(dmy[3], 10);
-            if (d >= 1 && d <= 31 && m >= 1 && m <= 12 && y >= 1990 && y <= 2100) {
-                return new Date(y, m - 1, d);
-            }
-        }
-
-        const ymd = str.match(/(\d{4})[\/\-\.](\d{1,2})[\/\-\.](\d{1,2})/);
-        if (ymd) {
-            const y = parseInt(ymd[1], 10);
-            const m = parseInt(ymd[2], 10);
-            const d = parseInt(ymd[3], 10);
-            if (d >= 1 && d <= 31 && m >= 1 && m <= 12 && y >= 1990 && y <= 2100) {
-                return new Date(y, m - 1, d);
-            }
-        }
-
-        const vn = str.match(/(?:ngày|ngay)?\s*(\d{1,2})\s*(?:tháng|thang)\s*(\d{1,2})\s*(?:năm|nam)\s*(\d{4})/i);
-        if (vn) {
-            const d = parseInt(vn[1], 10);
-            const m = parseInt(vn[2], 10);
-            const y = parseInt(vn[3], 10);
-            if (d >= 1 && d <= 31 && m >= 1 && m <= 12 && y >= 1990 && y <= 2100) {
-                return new Date(y, m - 1, d);
-            }
-        }
-
-        return null;
-    }
-
-    // Cho phép xem hoặc bật/tắt nhanh qua Console (F12): window.isPlusOneDayForPublishDate = false / true
-    winContexts.forEach(w => {
-        try {
-            Object.defineProperty(w, 'isPlusOneDayForPublishDate', {
-                configurable: true,
-                enumerable: true,
-                get: () => isPlusOneDayForPublishDate,
-                set: (val) => { isPlusOneDayForPublishDate = !!val; }
-            });
-        } catch (e) {
-            w.isPlusOneDayForPublishDate = isPlusOneDayForPublishDate;
-        }
     });
 
-    function computePublishDate(docDateOrString, fullText = '', filename = '', title = '', documentCode = '', aiIssuerLevel = '') {
-        const now = new Date();
-        const isCommune = isCommuneLevelDocument(aiIssuerLevel, fullText, title, documentCode, filename);
-        let baseDate = parseDateString(docDateOrString) || extractDocumentDateFromText(fullText, filename);
+    dropzone.onclick = () => fileInput.click();
+    fileInput.onchange = (e) => { addFiles(e.target.files); fileInput.value = ''; };
+    dropzone.ondragover = (e) => { e.preventDefault(); dropzone.classList.add('dragover'); };
+    dropzone.ondragleave = () => dropzone.classList.remove('dragover');
+    dropzone.ondrop = (e) => { e.preventDefault(); dropzone.classList.remove('dragover'); addFiles(e.dataTransfer.files); };
 
-        // Nếu tắt tính năng tự động điền ngày đăng: không can thiệp, để nguyên theo mặc định của web
-        if (!isPlusOneDayForPublishDate) {
-            return {
-                dateObj: now,
-                docDateObj: baseDate,
-                isComputedFromDoc: false,
-                isCommune: isCommune,
-                isManualUserDate: false,
-                isPlusOneDay: false,
-                isDisabled: true
-            };
-        }
+    document.getElementById('da-chk-plus-one-day').onchange = (e) => {
+        isPlusOneDayForPublishDate = e.target.checked;
+        gmSet('IS_PLUS_ONE_DAY_FOR_PUBLISH_DATE', isPlusOneDayForPublishDate);
+    };
 
-        // Nếu người dùng đã tự chỉnh sửa thủ công ngày trên form trước đó, ưu tiên sử dụng ngày người dùng đã chọn
-        if (isDateManuallyEditedByUser && currentPublishDateStr) {
-            const manualDate = parseDateString(currentPublishDateStr);
-            if (manualDate) {
-                manualDate.setHours(now.getHours(), now.getMinutes(), now.getSeconds());
-                return {
-                    dateObj: manualDate,
-                    docDateObj: baseDate,
-                    isComputedFromDoc: false,
-                    isCommune: isCommune,
-                    isManualUserDate: true,
-                    isPlusOneDay: false,
-                    isDisabled: false
-                };
-            }
-        }
+    const savedPromptKey = gmGet('LAST_SELECTED_PROMPT_KEY', 'default');
+    if (promptSelect && DEFAULT_PROMPTS[savedPromptKey]) promptSelect.value = savedPromptKey;
+    promptSelect.onchange = () => gmSet('LAST_SELECTED_PROMPT_KEY', promptSelect.value);
 
-        if (isCommune) {
-            // Nếu thuộc phạm vi XÃ: +1 ngày so với ngày văn bản
-            if (baseDate && !isNaN(baseDate.getTime())) {
-                const targetDate = new Date(baseDate.getTime());
-                targetDate.setDate(targetDate.getDate() + 1);
-                targetDate.setHours(now.getHours(), now.getMinutes(), now.getSeconds());
-                return {
-                    dateObj: targetDate,
-                    docDateObj: baseDate,
-                    isComputedFromDoc: true,
-                    isCommune: true,
-                    isPlusOneDay: true,
-                    isDisabled: false
-                };
-            }
-        } else {
-            // Nếu của TỈNH hay TRUNG ƯƠNG: không + thêm, để ngày hiện tại
-            return {
-                dateObj: now,
-                docDateObj: baseDate,
-                isComputedFromDoc: false,
-                isCommune: false,
-                isPlusOneDay: false,
-                isDisabled: false
-            };
-        }
+    function loadSettingsToUI() {
+        document.getElementById('da-api-keys-input').value = getApiKeyList().join('\n');
+        document.getElementById('da-model-select').value = gmGet('GEMINI_MODEL', 'gemini-3.1-flash-lite');
+        document.getElementById('da-cover-quality-select').value = gmGet('COVER_IMAGE_QUALITY', 'fast');
+        document.getElementById('da-opt-isnew').checked = Boolean(gmGet('FORM_OPT_ISNEW', true));
+        document.getElementById('da-opt-ishot').checked = Boolean(gmGet('FORM_OPT_ISHOT', false));
+        document.getElementById('da-opt-approved').checked = Boolean(gmGet('FORM_OPT_APPROVED', true));
+        document.getElementById('da-opt-auto-avatar').checked = Boolean(gmGet('FORM_OPT_AUTO_AVATAR', false));
+        document.getElementById('da-default-categories-input').value = gmGet('FORM_DEFAULT_CATEGORIES', '');
 
-        // Mặc định ngày hiện tại nếu không lấy được ngày văn bản
-        return {
-            dateObj: now,
-            docDateObj: null,
-            isComputedFromDoc: false,
-            isCommune: isCommune,
-            isPlusOneDay: false,
-            isDisabled: false
-        };
+        const pKey = promptSelect.value || 'default';
+        document.getElementById('da-editing-prompt-label').textContent = pKey;
+        document.getElementById('da-custom-prompt-input').value = gmGet('CUSTOM_PROMPT_' + pKey, null) || DEFAULT_PROMPTS[pKey] || DEFAULT_PROMPTS['default'];
     }
 
-    function formatDateToCMS(d) {
-        const day = String(d.getDate()).padStart(2, '0');
-        const month = String(d.getMonth() + 1).padStart(2, '0');
-        const year = d.getFullYear();
-        const hours = String(d.getHours()).padStart(2, '0');
-        const minutes = String(d.getMinutes()).padStart(2, '0');
-        const seconds = String(d.getSeconds()).padStart(2, '0');
-        return `${day}/${month}/${year} ${hours}:${minutes}:${seconds}`;
-    }
+    document.getElementById('da-save-settings-btn').onclick = () => {
+        gmSet('GEMINI_API_KEYS', document.getElementById('da-api-keys-input').value.trim());
+        gmSet('GEMINI_MODEL', document.getElementById('da-model-select').value);
+        gmSet('COVER_IMAGE_QUALITY', document.getElementById('da-cover-quality-select').value);
+        gmSet('FORM_OPT_ISNEW', document.getElementById('da-opt-isnew').checked);
+        gmSet('FORM_OPT_ISHOT', document.getElementById('da-opt-ishot').checked);
+        gmSet('FORM_OPT_APPROVED', document.getElementById('da-opt-approved').checked);
+        gmSet('FORM_OPT_AUTO_AVATAR', document.getElementById('da-opt-auto-avatar').checked);
+        gmSet('FORM_DEFAULT_CATEGORIES', document.getElementById('da-default-categories-input').value.trim());
 
-    function setPublishDateToForm(dateResult) {
-        // Khi TẮT: không điều chỉnh hay chỉnh sửa input ngày đăng nữa, để nguyên theo mặc định của web
-        if (!isPlusOneDayForPublishDate || (dateResult && dateResult.isDisabled)) {
-            currentPublishDateStr = '';
-            logStatus('Giữ nguyên Ngày đăng theo mặc định của trang Web (không can thiệp chỉnh sửa)', 'info');
+        const pKey = promptSelect.value || 'default';
+        const customPrompt = document.getElementById('da-custom-prompt-input').value.trim();
+        if (customPrompt) gmSet('CUSTOM_PROMPT_' + pKey, customPrompt);
+        logStatus('Đã lưu toàn bộ cấu hình AI & Form mặc định!', 'success');
+    };
+
+    document.getElementById('da-reset-prompt-btn').onclick = () => {
+        const pKey = promptSelect.value || 'default';
+        gmSet('CUSTOM_PROMPT_' + pKey, null);
+        document.getElementById('da-custom-prompt-input').value = DEFAULT_PROMPTS[pKey] || DEFAULT_PROMPTS['default'];
+        logStatus(`Đã khôi phục Prompt gốc cho mục "${pKey}".`, 'info');
+    };
+
+    // ==========================================
+    // 9. XỬ LÝ CHÍNH KHI BẤM BẮT ĐẦU
+    // ==========================================
+    startProcessBtn.onclick = async () => {
+        if (stagedFiles.length === 0) {
+            logStatus('Chưa có tệp nào được chọn!', 'error');
+            return;
+        }
+        const apiKeys = getApiKeyList();
+        if (apiKeys.length === 0) {
+            logStatus('Chưa nhập Gemini API Key! Hãy mở tab "⚙ Cấu hình" để nhập Key.', 'error');
+            document.querySelector('.da-tab-btn[data-tab="settings"]').click();
             return;
         }
 
-        const formattedStr = formatDateToCMS(dateResult.dateObj);
-        currentPublishDateStr = formattedStr;
+        startProcessBtn.disabled = true;
+        startProcessBtn.textContent = '⏳ Đang phân tích AI & xử lý Form...';
+        statusBox.innerHTML = '';
 
-        const applyDate = () => {
-            const matchedInputs = new Set();
+        try {
+            // Bước 1: Mở popup Insert Iframe nếu chưa mở
+            let iframe = await ensureCreateFormIsOpen(logStatus);
 
-            // 1. Tìm thẻ p-calendar
-            document.querySelectorAll('p-calendar, .p-calendar').forEach(pCal => {
-                if (pCal.closest('#da-modal, .da-auto-wrapper')) return;
-                const inp = pCal.querySelector('input');
-                if (inp) matchedInputs.add(inp);
-            });
+            // Bước 2: Tạo ảnh bìa từ trang 1 PDF hoặc file ảnh
+            let coverItem = stagedFiles.find(f => f.isCover) || stagedFiles[0];
+            let coverImageFile = null;
 
-            // 2. Tìm input theo nhãn "Ngày đăng"
-            document.querySelectorAll('label, span, div, b, strong').forEach(lbl => {
-                if (lbl.closest('#da-modal, .da-auto-wrapper')) return;
-                const txt = lbl.textContent.trim().toLowerCase();
-                if (txt.includes('ngày đăng') || txt.includes('ngay dang') || txt.includes('ngày xuất bản')) {
-                    const container = lbl.closest('.form-group, .form-item, .row, div') || lbl.parentElement;
-                    if (container) {
-                        const inp = container.querySelector('input');
-                        if (inp && !inp.closest('#da-modal, .da-auto-wrapper')) matchedInputs.add(inp);
-                    }
-                }
-            });
+            if (coverItem && /\.pdf$/i.test(coverItem.file.name)) {
+                logStatus(`Đang render Trang 1 của "${coverItem.file.name}" làm ảnh bìa...`, 'info');
+                const pdfData = await coverItem.file.arrayBuffer();
+                const pdfDoc = await window.pdfjsLib.getDocument({ data: pdfData }).promise;
+                const coverCfg = getCoverQualityConfig();
+                const page1 = await pdfDoc.getPage(1);
+                const viewport = page1.getViewport({ scale: coverCfg.scale });
+                const canvas = document.createElement('canvas');
+                const ctx = canvas.getContext('2d');
+                canvas.width = viewport.width;
+                canvas.height = viewport.height;
+                await page1.render({ canvasContext: ctx, viewport }).promise;
+                const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', coverCfg.quality));
+                const coverName = coverItem.file.name.replace(/\.[^/.]+$/, '') + '_cover.jpg';
+                coverImageFile = new File([blob], coverName, { type: 'image/jpeg' });
 
-            // 3. Tìm input theo formcontrolname hoặc ng-model chứa create/publish/date
-            document.querySelectorAll('input[formcontrolname*="date" i], input[formcontrolname*="createdate" i], input[formcontrolname*="publish" i], input[ng-model*="CreateDate"], input[name*="CreateDate"]').forEach(inp => {
-                if (!inp.closest('#da-modal, .da-auto-wrapper')) matchedInputs.add(inp);
-            });
-
-            matchedInputs.forEach(inp => {
-                setNativeInputValue(inp, formattedStr);
-
-                // Đồng bộ Angular Ivy & AngularJS Scope cho ô input ngày
-                syncFormFieldValue(inp, ['StrCreateDate', 'strCreateDate', 'CreateDate', 'createDate', 'PublishDate', 'publishDate', 'NgayDang', 'ngayDang'], formattedStr, { isDate: true, dateObj: dateResult.dateObj });
-
-                const pCalEl = inp.closest('p-calendar');
-                if (pCalEl) {
-                    syncToAngularIvy(pCalEl, pCalComp => {
-                        if (pCalComp.writeValue) pCalComp.writeValue(dateResult.dateObj);
-                        if (pCalComp.updateModel) pCalComp.updateModel(dateResult.dateObj);
-                        if (pCalComp.value !== undefined) pCalComp.value = dateResult.dateObj;
-                        if (pCalComp.inputFieldValue !== undefined) pCalComp.inputFieldValue = formattedStr;
-                        pCalComp.currentMonth = dateResult.dateObj.getMonth();
-                        pCalComp.currentYear = dateResult.dateObj.getFullYear();
-                        if (pCalComp.createMonth) pCalComp.createMonth(pCalComp.currentMonth, pCalComp.currentYear);
-                        return true;
-                    });
-                }
-            });
-        };
-
-        runWithRetries(applyDate, [0, 300, 800, 1500]);
-
-        if (dateResult.isManualUserDate) {
-            logStatus(`Đã giữ nguyên Ngày đăng theo giá trị bạn tự chọn trên Form: ${formattedStr.split(' ')[0]}`, 'info');
-        } else if (dateResult.isCommune && dateResult.isComputedFromDoc && dateResult.docDateObj) {
-            const docD = formatDateToCMS(dateResult.docDateObj).split(' ')[0];
-            const pubD = formattedStr.split(' ')[0];
-            if (dateResult.isPlusOneDay) {
-                logStatus(`Đã đặt Ngày đăng: ${pubD} (+1 ngày so với ngày văn bản xã ${docD})`, 'success');
-            } else {
-                logStatus(`Đã đặt Ngày đăng: ${pubD} (theo đúng ngày văn bản xã ${docD}, không cộng thêm ngày)`, 'success');
+                document.getElementById('da-cover-preview').src = URL.createObjectURL(blob);
+                document.getElementById('da-preview-info').textContent = `${coverName} (${(blob.size / 1024).toFixed(1)} KB)`;
+                document.getElementById('da-preview-area').style.display = 'flex';
+            } else if (coverItem && coverItem.file.type.startsWith('image/')) {
+                coverImageFile = coverItem.file;
             }
-        } else if (!dateResult.isCommune) {
-            logStatus(`Văn bản cấp Tỉnh/TW: giữ Ngày đăng là ngày hiện tại (${formattedStr})`, 'info');
-        } else {
-            logStatus(`Đã đặt Ngày đăng: ${formattedStr}`, 'info');
+
+            // Bước 3: Trích xuất toàn bộ văn bản từ các file PDF được chọn gửi AI
+            const geminiFiles = stagedFiles.filter(f => f.sendToGemini);
+            let combinedText = '';
+            for (const item of (geminiFiles.length > 0 ? geminiFiles : [stagedFiles[0]])) {
+                if (/\.pdf$/i.test(item.file.name)) {
+                    logStatus(`Đang đọc chữ từ "${item.file.name}"...`, 'info');
+                    const pdfData = await item.file.arrayBuffer();
+                    const pdfDoc = await window.pdfjsLib.getDocument({ data: pdfData }).promise;
+                    combinedText += `\n\n=== TỆP: ${item.file.name} (${pdfDoc.numPages} trang) ===\n`;
+                    for (let p = 1; p <= pdfDoc.numPages; p++) {
+                        const page = await pdfDoc.getPage(p);
+                        const tc = await page.getTextContent();
+                        combinedText += `\n--- Trang ${p} ---\n` + tc.items.map(it => it.str).join(' ');
+                    }
+                } else {
+                    combinedText += `\n\n=== TỆP ĐÍNH KÈM: ${item.file.name} ===\n`;
+                }
+            }
+
+            let base64Cover = null;
+            if (coverImageFile) {
+                base64Cover = await new Promise(res => {
+                    const reader = new FileReader();
+                    reader.onloadend = () => res(reader.result ? reader.result.split(',')[1] : null);
+                    reader.readAsDataURL(coverImageFile);
+                });
+            }
+
+            // Bước 4: Gọi Gemini AI
+            const pKey = promptSelect.value || 'default';
+            logStatus(`Đang gửi dữ liệu tới Gemini AI (Mẫu: ${PROMPT_LABELS[pKey] || pKey})...`, 'info');
+            const aiResult = await callGeminiAI(combinedText, (geminiFiles[0] || stagedFiles[0]).file.name, base64Cover, pKey, apiKeys);
+            logStatus('Gemini AI đã sinh Tiêu đề, Tóm tắt & Nội dung hoàn tất!', 'success');
+
+            const finalTitle = (aiResult.title || '').trim() || stagedFiles[0].file.name.replace(/\.[^/.]+$/, '');
+            const cleanDocCode = (aiResult.documentCode || '').replace(/\s*\/\s*/g, '/').trim();
+            const pubDateResult = computePublishDate(
+                aiResult.documentDate,
+                combinedText,
+                stagedFiles[0].file.name,
+                finalTitle,
+                cleanDocCode,
+                aiResult.issuerLevel
+            );
+
+            // Bước 5: Upload Ảnh đại diện (nếu có) qua cơ chế PostBack gốc của trang mới
+            if (coverImageFile) {
+                await uploadFilesViaNativePostBack(iframe, [coverImageFile], 'AvatarImage', logStatus);
+                iframe = findInsertIframe() || iframe;
+                logStatus('Đã upload Ảnh đại diện lên hệ thống thành công!', 'success');
+            }
+
+            // Bước 6: Upload tất cả File đính kèm qua #fupEditor ('AmazonDocument')
+            const attachFiles = stagedFiles.map(s => s.file);
+            if (attachFiles.length > 0) {
+                await uploadFilesViaNativePostBack(iframe, attachFiles, 'AmazonDocument', logStatus);
+                iframe = findInsertIframe() || iframe;
+                logStatus('Đã upload tệp đính kèm qua hệ thống!', 'success');
+            }
+
+            // Bước 7: Điền toàn bộ các trường vào Form trong Iframe (sau khi mọi PostBack đã ổn định)
+            const win = iframe.contentWindow;
+            const doc = iframe.contentDocument || win.document;
+
+            // Tiêu đề
+            const txtTitle = doc.getElementById('ctrlAI9_fvArticle_txtTitle');
+            if (txtTitle) {
+                txtTitle.value = finalTitle;
+                txtTitle.dispatchEvent(new Event('change', { bubbles: true }));
+            }
+
+            // Nội dung tóm tắt (RadEditor editSummary)
+            const summaryHtml = aiResult.summaryText ? `<p>${aiResult.summaryText}</p>` : '';
+            if (summaryHtml) {
+                setRadEditorHtml(win, doc, 'ctrlAI9_fvArticle_editSummary', summaryHtml);
+            }
+
+            // Nội dung chi tiết (RadEditor editContent):
+            // Bóc tách chỉ lấy link tải file thật từ server vừa chèn, loại bỏ khung <iframe> PDF viewer chiếm diện tích
+            const serverInsertedHtml = getRadEditorHtml(win, doc, 'ctrlAI9_fvArticle_editContent')
+                .replace(/@#cursorContent/g, '')
+                .replace(/<span id="editor-caret-marker"[^>]*>.*?<\/span>/gi, '')
+                .trim();
+
+            function buildCleanAttachmentBoxHtml(rawHtml) {
+                if (!rawHtml) return '';
+                const temp = document.createElement('div');
+                temp.innerHTML = rawHtml;
+                // Loại bỏ toàn bộ iframe viewer PDF chiếm diện tích
+                temp.querySelectorAll('iframe').forEach(ifr => ifr.remove());
+
+                const links = [];
+                const seenHref = new Set();
+                temp.querySelectorAll('a[href]').forEach(a => {
+                    const href = (a.getAttribute('href') || '').trim();
+                    if (!href || seenHref.has(href)) return;
+                    seenHref.add(href);
+                    const name = (a.textContent || '').trim() || decodeURIComponent(href.split('/').pop() || 'Tệp đính kèm');
+                    links.push({ href, name });
+                });
+
+                if (links.length === 0) return '';
+
+                const itemsHtml = links.map(it => {
+                    const lower = it.name.toLowerCase();
+                    const icon = lower.endsWith('.pdf') ? '📄'
+                        : (lower.endsWith('.doc') || lower.endsWith('.docx')) ? '📝'
+                        : (/\.(jpe?g|png|gif|webp)$/i.test(lower)) ? '🖼️' : '📎';
+                    return `
+                        <li style="margin: 6px 0; list-style: none;">
+                            <a href="${escapeHtml(it.href)}" target="_blank" rel="noopener noreferrer" style="display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; background: #ffffff; border: 1px solid #cbd5e1; border-radius: 6px; color: #0369a1; font-weight: 600; font-size: 13.5px; text-decoration: none;">
+                                <span>${icon}</span>
+                                <span style="text-decoration: underline;">${escapeHtml(it.name)}</span>
+                                <span style="font-size: 11.5px; color: #0284c7; background: #e0f2fe; padding: 2px 8px; border-radius: 999px; font-weight: 600;">Xem / Tải về</span>
+                            </a>
+                        </li>
+                    `;
+                }).join('');
+
+                return `
+                    <p>&nbsp;</p>
+                    <div style="margin-top: 20px; padding: 14px 18px; background-color: #f8fafc; border: 1px solid #cbd5e1; border-left: 4px solid #0078d4; border-radius: 8px;">
+                        <div style="font-weight: 700; color: #0078d4; font-size: 13.5px; margin-bottom: 10px; text-transform: uppercase; letter-spacing: 0.3px;">
+                            📁 Tài liệu đính kèm:
+                        </div>
+                        <ul style="margin: 0; padding: 0;">
+                            ${itemsHtml}
+                        </ul>
+                    </div>
+                `;
+            }
+
+            const cleanAttachmentBox = buildCleanAttachmentBoxHtml(serverInsertedHtml);
+            let mergedContentHtml = aiResult.contentHtml || '';
+            if (cleanAttachmentBox) {
+                mergedContentHtml += cleanAttachmentBox;
+            }
+            setRadEditorHtml(win, doc, 'ctrlAI9_fvArticle_editContent', mergedContentHtml);
+
+            // Ngày tạo & Hiển thị từ ngày
+            setRadDate(win, doc, 'ctrlAI9_fvArticle_txtDateCreate', pubDateResult.dateObj);
+            setRadDate(win, doc, 'ctrlAI9_fvArticle_txtFromDate', pubDateResult.dateObj);
+            logStatus(`Đã đặt Ngày tạo/Hiển thị: ${pubDateResult.formatted}${pubDateResult.addedDay ? ' (Đã +1 ngày VB cấp xã)' : ''}`, 'info');
+
+            // Checkboxes Cấu hình hiển thị
+            const chkIsNew = doc.getElementById('ctrlAI9_fvArticle_chkIsNew');
+            const chkIsHot = doc.getElementById('ctrlAI9_fvArticle_chkIsHot');
+            const chkApproved = doc.getElementById('ctrlAI9_fvArticle_chkApproved');
+            const chkAutoAvatar = doc.getElementById('ctrlAI9_fvArticle_chkAutoGetImagePathFromDetail');
+
+            if (chkIsNew) chkIsNew.checked = Boolean(gmGet('FORM_OPT_ISNEW', true));
+            if (chkIsHot) chkIsHot.checked = Boolean(gmGet('FORM_OPT_ISHOT', false));
+            if (chkApproved) chkApproved.checked = Boolean(gmGet('FORM_OPT_APPROVED', true));
+            if (chkAutoAvatar && !coverImageFile) chkAutoAvatar.checked = Boolean(gmGet('FORM_OPT_AUTO_AVATAR', false));
+
+            // Chọn chuyên mục trong RadTreeView
+            const rawCats = gmGet('FORM_DEFAULT_CATEGORIES', '');
+            const catList = rawCats ? rawCats.split(',').map(s => s.trim()).filter(Boolean) : [];
+            if (catList.length === 0 && PROMPT_LABELS[pKey] && pKey !== 'default') {
+                catList.push(PROMPT_LABELS[pKey].replace(/\s*\(.*?\)\s*/g, ''));
+            }
+            const ticked = selectCategoryInTree(win, doc, catList);
+            if (ticked.length > 0) {
+                logStatus(`Đã tự động chọn chuyên mục: ${ticked.join(', ')}`, 'success');
+            }
+
+            recordPublishedDocument(cleanDocCode, finalTitle, stagedFiles[0].file.name);
+            logStatus('🎉 HOÀN TẤT! Vui lòng kiểm tra lại bài viết trên Form và bấm nút "Lưu".', 'success');
+
+            setTimeout(() => {
+                modalOverlay.classList.remove('show');
+            }, 1400);
+        } catch (err) {
+            console.error('[DucAn Auto Article]', err);
+            logStatus('Lỗi: ' + (err.message || err), 'error');
+        } finally {
+            startProcessBtn.disabled = false;
+            startProcessBtn.textContent = '🚀 Bắt đầu Phân tích AI, Upload & Điền vào Form';
         }
-    }
-
-    // ==========================================
-    // 10. VIỆT HÓA THÁNG & THỨ TRONG BỘ CHỌN LỊCH (CALENDAR SELECTOR)
-    // ==========================================
-    const MONTH_MAP_VI = {
-        'january': 'Tháng 1',
-        'february': 'Tháng 2',
-        'march': 'Tháng 3',
-        'april': 'Tháng 4',
-        'may': 'Tháng 5',
-        'june': 'Tháng 6',
-        'july': 'Tháng 7',
-        'august': 'Tháng 8',
-        'september': 'Tháng 9',
-        'october': 'Tháng 10',
-        'november': 'Tháng 11',
-        'december': 'Tháng 12',
-        'jan': 'Tháng 1',
-        'feb': 'Tháng 2',
-        'mar': 'Tháng 3',
-        'apr': 'Tháng 4',
-        'may': 'Tháng 5',
-        'jun': 'Tháng 6',
-        'jul': 'Tháng 7',
-        'aug': 'Tháng 8',
-        'sep': 'Tháng 9',
-        'oct': 'Tháng 10',
-        'nov': 'Tháng 11',
-        'dec': 'Tháng 12'
     };
-
-    const DAY_MAP_VI = {
-        'su': 'CN', 'sun': 'CN', 'sunday': 'CN',
-        'mo': 'T2', 'mon': 'T2', 'monday': 'T2',
-        'tu': 'T3', 'tue': 'T3', 'tuesday': 'T3',
-        'we': 'T4', 'wed': 'T4', 'wednesday': 'T4',
-        'th': 'T5', 'thu': 'T5', 'thursday': 'T5',
-        'fr': 'T6', 'fri': 'T6', 'friday': 'T6',
-        'sa': 'T7', 'sat': 'T7', 'saturday': 'T7'
-    };
-
-    function localizeCalendarDOM() {
-        const datepickers = document.querySelectorAll('.p-datepicker, .ui-datepicker, p-calendar .p-datepicker-panel');
-        if (datepickers.length === 0) return;
-
-        datepickers.forEach(dp => {
-            // 1. Việt hoá tên Tháng ở tiêu đề (VD: "September" -> "Tháng 9")
-            const monthSpans = dp.querySelectorAll('.p-datepicker-month, .ui-datepicker-month');
-            monthSpans.forEach(mEl => {
-                const raw = mEl.textContent.trim().toLowerCase();
-                if (MONTH_MAP_VI[raw]) {
-                    mEl.textContent = MONTH_MAP_VI[raw];
-                }
-            });
-
-            // Nếu tiêu đề dạng text node trực tiếp trong .p-datepicker-title (VD: "September 2026")
-            const titleEls = dp.querySelectorAll('.p-datepicker-title, .ui-datepicker-title');
-            titleEls.forEach(tEl => {
-                for (const node of tEl.childNodes) {
-                    if (node.nodeType === Node.TEXT_NODE && node.nodeValue) {
-                        let text = node.nodeValue;
-                        Object.keys(MONTH_MAP_VI).forEach(enMonth => {
-                            const regex = new RegExp(`\\b${enMonth}\\b`, 'gi');
-                            if (regex.test(text)) {
-                                text = text.replace(regex, MONTH_MAP_VI[enMonth]);
-                            }
-                        });
-                        node.nodeValue = text;
-                    }
-                }
-            });
-
-            // 2. Việt hoá <select> chọn tháng (nếu p-calendar cấu hình monthNavigator)
-            const monthSelects = dp.querySelectorAll('select.p-datepicker-month, select.ui-datepicker-month');
-            monthSelects.forEach(sel => {
-                Array.from(sel.options).forEach(opt => {
-                    const raw = opt.text.trim().toLowerCase();
-                    if (MONTH_MAP_VI[raw]) {
-                        opt.text = MONTH_MAP_VI[raw];
-                    }
-                });
-            });
-
-            // 3. Việt hoá lưới chọn tháng (.p-monthpicker)
-            const monthPickerItems = dp.querySelectorAll('.p-monthpicker-month, .ui-monthpicker-month');
-            monthPickerItems.forEach(item => {
-                const raw = item.textContent.trim().toLowerCase();
-                if (MONTH_MAP_VI[raw]) {
-                    item.textContent = MONTH_MAP_VI[raw];
-                }
-            });
-
-            // 4. Việt hoá thứ trong tuần (Su, Mo, Tu, We, Th, Fr, Sa -> CN, T2, T3, T4, T5, T6, T7)
-            const daySpans = dp.querySelectorAll('.p-datepicker-calendar th span, table thead th span');
-            if (daySpans.length > 0) {
-                daySpans.forEach(sp => {
-                    const raw = sp.textContent.trim().toLowerCase();
-                    if (DAY_MAP_VI[raw]) {
-                        sp.textContent = DAY_MAP_VI[raw];
-                    }
-                });
-            } else {
-                const dayHeaders = dp.querySelectorAll('table thead th, .p-datepicker-calendar th');
-                dayHeaders.forEach(th => {
-                    const raw = th.textContent.trim().toLowerCase();
-                    if (DAY_MAP_VI[raw]) {
-                        th.textContent = DAY_MAP_VI[raw];
-                    }
-                });
-            }
-        });
-    }
-
-    function configurePrimeNgLocale() {
-        syncToAngularIvy('p-calendar', comp => {
-            if (comp && comp.config && comp.config.setTranslation) {
-                comp.config.setTranslation({
-                    dayNames: ["Chủ nhật", "Thứ hai", "Thứ ba", "Thứ tư", "Thứ năm", "Thứ sáu", "Thứ bảy"],
-                    dayNamesShort: ["CN", "T2", "T3", "T4", "T5", "T6", "T7"],
-                    dayNamesMin: ["CN", "T2", "T3", "T4", "T5", "T6", "T7"],
-                    monthNames: ["Tháng 1", "Tháng 2", "Tháng 3", "Tháng 4", "Tháng 5", "Tháng 6", "Tháng 7", "Tháng 8", "Tháng 9", "Tháng 10", "Tháng 11", "Tháng 12"],
-                    monthNamesShort: ["Tháng 1", "Tháng 2", "Tháng 3", "Tháng 4", "Tháng 5", "Tháng 6", "Tháng 7", "Tháng 8", "Tháng 9", "Tháng 10", "Tháng 11", "Tháng 12"],
-                    today: "Hôm nay",
-                    clear: "Xóa",
-                    dateFormat: "dd/mm/yy",
-                    weekHeader: "Tuần"
-                });
-                return true;
-            }
-            return false;
-        });
-    }
-
 })();
+
