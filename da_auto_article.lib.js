@@ -5,7 +5,9 @@
 // @description  Kéo thả PDF/Word, cắt ảnh bìa 16:9, phân tích Gemini AI, tự động upload và điền form bài viết.
 // @author       DA Assistant
 // @match        https://ducan.lamdong.gov.vn/admin/*
-// @match        https://*.lamdong.gov.vn/admin/Main.aspx*
+// @match        https://ducan.lamdong.gov.vn/Admin/*
+// @match        https://*.lamdong.gov.vn/admin/*
+// @match        https://*.lamdong.gov.vn/Admin/*
 // @grant        unsafeWindow
 // @grant        GM_setValue
 // @grant        GM_getValue
@@ -209,7 +211,7 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
             position: fixed;
             bottom: 20px;
             right: 20px;
-            z-index: 999990;
+            z-index: 2147483640;
             font-family: 'Segoe UI', Roboto, Arial, sans-serif;
             display: none;
         }
@@ -237,7 +239,7 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
             inset: 0;
             background: rgba(15, 23, 42, 0.55);
             backdrop-filter: blur(3px);
-            z-index: 999999;
+            z-index: 2147483645;
             display: none;
             justify-content: center;
             align-items: center;
@@ -364,7 +366,7 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
             top: 14px;
             left: 50%;
             transform: translateX(-50%);
-            z-index: 1000005;
+            z-index: 2147483647;
             background: #0f172a;
             color: #ffffff;
             padding: 8px 16px;
@@ -1372,7 +1374,7 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
         for (const f of iframes) {
             try {
                 // Chỉ tính các iframe đang thực sự hiển thị (tránh tab ẩn vẫn giữ iframe trong DOM)
-                if (f.offsetParent === null) continue;
+                if (f.offsetWidth === 0 || f.offsetHeight === 0) continue;
                 const src = (f.getAttribute('src') || '');
                 const fDoc = f.contentDocument || (f.contentWindow && f.contentWindow.document);
                 if (!fDoc) continue;
@@ -1385,9 +1387,77 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
         return false;
     }
 
+    // Nhúng nút/vùng kéo thả ngay cạnh nút Lưu | Thoát bên trong Form Tạo bài viết
+    function ensureToolbarAiButtonInForm() {
+        const ifr = findInsertIframe();
+        if (!ifr) return;
+        try {
+            const iDoc = ifr.contentDocument || (ifr.contentWindow && ifr.contentWindow.document);
+            if (!iDoc || iDoc.getElementById('da-inline-ai-btn')) return;
+
+            const ul = iDoc.querySelector('#ctrlAI9_fvArticle_toolEditArticle ul.rtbUL');
+            if (!ul) return;
+
+            const li = iDoc.createElement('li');
+            li.id = 'da-inline-ai-toolbar-item';
+            li.style.cssText = 'display:inline-flex;align-items:center;margin-left:10px;vertical-align:middle;';
+
+            const btn = iDoc.createElement('button');
+            btn.type = 'button';
+            btn.id = 'da-inline-ai-btn';
+            const baseLabel = '✨ Tạo bài viết AI (Bấm hoặc kéo thả file vào đây)';
+            btn.textContent = baseLabel;
+            btn.style.cssText = 'background:linear-gradient(135deg,#0078d4,#005a9e);color:#fff;border:1.5px dashed #93c5fd;border-radius:6px;padding:4px 14px;font-size:12.5px;font-weight:600;cursor:pointer;line-height:1.4;transition:all 0.15s;box-shadow:0 2px 6px rgba(0,120,212,0.28);';
+
+            btn.onclick = (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                loadSettingsToUI();
+                modalOverlay.classList.add('show');
+            };
+            btn.addEventListener('dragenter', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                btn.style.background = 'linear-gradient(135deg,#059669,#047857)';
+                btn.style.transform = 'scale(1.03)';
+                btn.textContent = '📥 Thả file vào đây để tạo bài!';
+            });
+            btn.addEventListener('dragover', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+            });
+            btn.addEventListener('dragleave', (e) => {
+                if (e.target === btn) {
+                    btn.style.background = 'linear-gradient(135deg,#0078d4,#005a9e)';
+                    btn.style.transform = '';
+                    btn.textContent = baseLabel;
+                }
+            });
+            btn.addEventListener('drop', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                btn.style.background = 'linear-gradient(135deg,#0078d4,#005a9e)';
+                btn.style.transform = '';
+                btn.textContent = baseLabel;
+                const dt = e.dataTransfer;
+                if (dt && dt.files && dt.files.length > 0) {
+                    loadSettingsToUI();
+                    modalOverlay.classList.add('show');
+                    addFiles(dt.files);
+                    logStatus(`Đã nhận ${dt.files.length} tệp kéo thả từ thanh công cụ Form.`, 'success');
+                }
+            });
+
+            li.appendChild(btn);
+            ul.appendChild(li);
+        } catch (e) { }
+    }
+
     function updateFloatingButtonVisibility() {
         const ready = isNewsManagementReady();
         wrapper.style.display = ready ? 'block' : 'none';
+        if (ready) ensureToolbarAiButtonInForm();
     }
     updateFloatingButtonVisibility();
     setInterval(updateFloatingButtonVisibility, 800);
