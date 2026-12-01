@@ -540,7 +540,10 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
         const mo = parseInt(m[2], 10);
         const y = parseInt(m[3], 10);
         if (mo < 1 || mo > 12 || d < 1 || d > 31) return null;
-        return new Date(y, mo - 1, d, new Date().getHours(), new Date().getMinutes(), 0);
+        const now = new Date();
+        const dt = new Date(y, mo - 1, d, now.getHours(), now.getMinutes(), 0);
+        if (dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d) return null;
+        return dt;
     }
 
     function extractDocumentDateFromText(text, filename = '') {
@@ -593,10 +596,11 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
     }
 
     function findInsertIframe() {
-        // Tìm iframe đang mở trong dialog windialog có chứa form bài viết (ctrlAI9_fvArticle_txtTitle)
+        // Tìm iframe đang mở & hiển thị trong dialog windialog có chứa form bài viết (ctrlAI9_fvArticle_txtTitle)
         const dialogs = Array.from(document.querySelectorAll('div[type="configDialog"].windialog iframe, iframe[src*="ModuleController.aspx"]'));
         for (const ifr of dialogs) {
             try {
+                if (ifr.offsetWidth === 0 || ifr.offsetHeight === 0) continue;
                 const iDoc = ifr.contentDocument || (ifr.contentWindow && ifr.contentWindow.document);
                 if (iDoc && iDoc.getElementById('ctrlAI9_fvArticle_txtTitle')) {
                     return ifr;
@@ -796,7 +800,7 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
         nodeSpans.forEach(span => {
             const labelNorm = normalizeVn(span.textContent || '');
             if (!labelNorm) return;
-            const isMatch = targetsNorm.some(t => labelNorm === t || labelNorm.includes(t));
+            const isMatch = targetsNorm.some(t => labelNorm === t || (t.length >= 6 && labelNorm.includes(t)));
             if (isMatch) {
                 const li = span.closest('li.rtLI');
                 const chk = li ? li.querySelector('input.rtChk[type="checkbox"]') : null;
@@ -911,7 +915,11 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
         treeEl.querySelectorAll('li.rtLI span.rtIn').forEach(span => {
             const labelNorm = normalizeVn(span.textContent || '');
             if (!labelNorm) return;
-            const isMatch = targetsNorm.some(t => labelNorm === t || labelNorm.includes(t) || t.includes(labelNorm));
+            const isMatch = targetsNorm.some(t =>
+                labelNorm === t ||
+                (t.length >= 6 && labelNorm.includes(t)) ||
+                (labelNorm.length >= 6 && t.includes(labelNorm))
+            );
             if (isMatch) {
                 span.classList.add('da-cat-suggested');
                 span.style.backgroundColor = '#fef08a';
@@ -963,7 +971,7 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
         }
 
         let userSelectedModel = gmGet('GEMINI_MODEL', 'gemini-3.8-flash');
-        const deprecatedModels = ['gemini-1.5-flash', 'gemini-1.5-pro', 'gemini-2.0-flash', 'gemini-2.0-flash-lite', 'gemini-2.5-flash', 'gemini-2.5-pro'];
+        const deprecatedModels = ['gemini-1.5-flash', 'gemini-1.5-pro', 'gemini-2.0-flash', 'gemini-2.0-flash-lite'];
         if (!userSelectedModel || deprecatedModels.includes(userSelectedModel)) {
             userSelectedModel = 'gemini-3.8-flash';
             gmSet('GEMINI_MODEL', userSelectedModel);
@@ -1334,7 +1342,13 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
         modalOverlay.classList.add('show');
     };
 
+    let hideProgressTimer = null;
+
     function setProgress(pct, label, isError = false) {
+        if (hideProgressTimer) {
+            clearTimeout(hideProgressTimer);
+            hideProgressTimer = null;
+        }
         const clamped = Math.max(0, Math.min(100, Math.round(pct)));
         const wrap = document.getElementById('da-progress-wrap');
         const fill = document.getElementById('da-progress-fill');
@@ -1361,8 +1375,10 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
     }
 
     function hideProgressDelayed(ms = 2500) {
-        setTimeout(() => {
+        if (hideProgressTimer) clearTimeout(hideProgressTimer);
+        hideProgressTimer = setTimeout(() => {
             miniProgressEl.style.display = 'none';
+            hideProgressTimer = null;
         }, ms);
     }
 
@@ -1451,6 +1467,13 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
 
             li.appendChild(btn);
             ul.appendChild(li);
+
+            // Chặn trình duyệt mở thẳng file PDF nếu người dùng thả trượt ra ngoài nút vài pixel trên nền Form
+            if (!iDoc.__daDragDropGuarded) {
+                iDoc.__daDragDropGuarded = true;
+                iDoc.addEventListener('dragover', (e) => { e.preventDefault(); });
+                iDoc.addEventListener('drop', (e) => { e.preventDefault(); });
+            }
         } catch (e) { }
     }
 
@@ -1560,7 +1583,7 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
         document.getElementById('da-api-keys-input').value = getApiKeyList().join('\n');
         const modelSel = document.getElementById('da-model-select');
         let savedModel = gmGet('GEMINI_MODEL', 'gemini-3.8-flash');
-        const oldDepr = ['gemini-1.5-flash', 'gemini-1.5-pro', 'gemini-2.0-flash', 'gemini-2.0-flash-lite', 'gemini-2.5-flash', 'gemini-2.5-pro'];
+        const oldDepr = ['gemini-1.5-flash', 'gemini-1.5-pro', 'gemini-2.0-flash', 'gemini-2.0-flash-lite'];
         if (!savedModel || oldDepr.includes(savedModel)) {
             savedModel = 'gemini-3.8-flash';
             gmSet('GEMINI_MODEL', savedModel);
@@ -1687,6 +1710,46 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
             setProgress(10, 'Bước 1/7: Đang mở form Tạo mới...');
             let iframe = await ensureCreateFormIsOpen(logStatus);
 
+            // Helper chống treo vô hạn khi đọc file / PDF.js Worker bị kẹt
+            function withTimeout(promise, ms, label) {
+                return new Promise((resolve, reject) => {
+                    const timer = setTimeout(() => reject(new Error(`Quá thời gian (${Math.round(ms / 1000)}s) khi ${label}.`)), ms);
+                    Promise.resolve(promise).then(
+                        (val) => { clearTimeout(timer); resolve(val); },
+                        (err) => { clearTimeout(timer); reject(err); }
+                    );
+                });
+            }
+
+            async function loadPdfDocumentSafe(arrayBuffer, fileName) {
+                if (typeof window.pdfjsLib === 'undefined' || typeof window.pdfjsLib.getDocument !== 'function') {
+                    throw new Error('Thư viện PDF.js chưa tải xong. Hãy tải lại trang (F5) và thử lại.');
+                }
+                try {
+                    return await withTimeout(
+                        window.pdfjsLib.getDocument({ data: arrayBuffer.slice(0) }).promise,
+                        12000,
+                        `khởi tạo PDF "${fileName}"`
+                    );
+                } catch (workerErr) {
+                    logStatus(`PDF Worker phản hồi chậm (${workerErr.message}), chuyển sang chế độ đọc trực tiếp cho "${fileName}"...`, 'warn');
+                    return await withTimeout(
+                        window.pdfjsLib.getDocument({ data: arrayBuffer.slice(0), disableWorker: true }).promise,
+                        25000,
+                        `đọc PDF trực tiếp "${fileName}"`
+                    );
+                }
+            }
+
+            const pdfDocCache = new Map();
+            async function getPdfDocForFile(file) {
+                if (pdfDocCache.has(file)) return pdfDocCache.get(file);
+                const rawBuf = await withTimeout(file.arrayBuffer(), 15000, `đọc dữ liệu tệp "${file.name}"`);
+                const docObj = await loadPdfDocumentSafe(rawBuf, file.name);
+                pdfDocCache.set(file, docObj);
+                return docObj;
+            }
+
             // Bước 2: Tạo ảnh bìa từ trang 1 PDF hoặc file ảnh (hỗ trợ cắt sẵn 16:9 1200x675)
             setProgress(22, 'Bước 2/7: Đang tạo ảnh bìa 16:9...');
             let coverItem = stagedFiles.find(f => f.isCover) || stagedFiles[0];
@@ -1696,41 +1759,64 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
 
             if (coverItem && /\.pdf$/i.test(coverItem.file.name)) {
                 logStatus(`Đang render Trang 1 của "${coverItem.file.name}" làm ảnh bìa...`, 'info');
-                const pdfData = await coverItem.file.arrayBuffer();
-                const pdfDoc = await window.pdfjsLib.getDocument({ data: pdfData }).promise;
+                const pdfDoc = await getPdfDocForFile(coverItem.file);
                 const coverCfg = getCoverQualityConfig();
-                const page1 = await pdfDoc.getPage(1);
+                const page1 = await withTimeout(pdfDoc.getPage(1), 15000, `tải Trang 1 của "${coverItem.file.name}"`);
                 const viewport = page1.getViewport({ scale: coverCfg.scale });
                 const canvas = document.createElement('canvas');
                 const ctx = canvas.getContext('2d');
                 canvas.width = viewport.width;
                 canvas.height = viewport.height;
-                await page1.render({ canvasContext: ctx, viewport }).promise;
+                await withTimeout(page1.render({ canvasContext: ctx, viewport }).promise, 20000, `render Trang 1 của "${coverItem.file.name}"`);
 
                 // Giữ bản full Trang 1 gửi cho Gemini Vision đọc đủ chữ & ngày ký ở cuối trang
                 fullCoverDataUrl = canvas.toDataURL('image/jpeg', 0.82);
 
                 const outputCanvas = shouldCrop16x9 ? cropTo16x9Canvas(canvas, true) : canvas;
-                const blob = await new Promise(resolve => outputCanvas.toBlob(resolve, 'image/jpeg', coverCfg.quality));
+                const blob = await withTimeout(
+                    new Promise(resolve => outputCanvas.toBlob(resolve, 'image/jpeg', coverCfg.quality)),
+                    10000,
+                    `xuất ảnh bìa "${coverItem.file.name}"`
+                );
+                if (!blob) throw new Error('Không thể tạo dữ liệu ảnh bìa JPEG.');
                 const coverName = coverItem.file.name.replace(/\.[^/.]+$/, '') + (shouldCrop16x9 ? '_cover_16x9.jpg' : '_cover.jpg');
                 coverImageFile = new File([blob], coverName, { type: 'image/jpeg' });
 
-                document.getElementById('da-cover-preview').src = URL.createObjectURL(blob);
+                const previewImg = document.getElementById('da-cover-preview');
+                if (previewImg.dataset.objUrl) {
+                    try { URL.revokeObjectURL(previewImg.dataset.objUrl); } catch (e) { }
+                }
+                const objUrl = URL.createObjectURL(blob);
+                previewImg.dataset.objUrl = objUrl;
+                previewImg.src = objUrl;
                 document.getElementById('da-preview-info').textContent = `${coverName} (${outputCanvas.width}×${outputCanvas.height}px, ${(blob.size / 1024).toFixed(1)} KB)`;
                 document.getElementById('da-preview-area').style.display = 'flex';
-            } else if (coverItem && coverItem.file.type.startsWith('image/')) {
+            } else if (coverItem && (coverItem.file.type.startsWith('image/') || /\.(jpe?g|png|gif|webp)$/i.test(coverItem.file.name))) {
                 if (shouldCrop16x9) {
-                    const imgEl = await new Promise((res, rej) => {
+                    const rawImgUrl = URL.createObjectURL(coverItem.file);
+                    const imgEl = await withTimeout(new Promise((res, rej) => {
                         const im = new Image();
                         im.onload = () => res(im);
-                        im.onerror = rej;
-                        im.src = URL.createObjectURL(coverItem.file);
-                    });
+                        im.onerror = () => rej(new Error(`Không thể đọc ảnh "${coverItem.file.name}".`));
+                        im.src = rawImgUrl;
+                    }), 10000, `tải ảnh "${coverItem.file.name}"`);
+                    try { URL.revokeObjectURL(rawImgUrl); } catch (e) { }
                     const croppedCanvas = cropTo16x9Canvas(imgEl, false);
-                    const blob = await new Promise(resolve => croppedCanvas.toBlob(resolve, 'image/jpeg', 0.88));
+                    const blob = await withTimeout(
+                        new Promise(resolve => croppedCanvas.toBlob(resolve, 'image/jpeg', 0.88)),
+                        10000,
+                        `cắt ảnh bìa "${coverItem.file.name}"`
+                    );
+                    if (!blob) throw new Error('Không thể xuất ảnh bìa 16:9.');
                     const coverName = coverItem.file.name.replace(/\.[^/.]+$/, '') + '_16x9.jpg';
                     coverImageFile = new File([blob], coverName, { type: 'image/jpeg' });
-                    document.getElementById('da-cover-preview').src = URL.createObjectURL(blob);
+                    const previewImg = document.getElementById('da-cover-preview');
+                    if (previewImg.dataset.objUrl) {
+                        try { URL.revokeObjectURL(previewImg.dataset.objUrl); } catch (e) { }
+                    }
+                    const objUrl = URL.createObjectURL(blob);
+                    previewImg.dataset.objUrl = objUrl;
+                    previewImg.src = objUrl;
                     document.getElementById('da-preview-info').textContent = `${coverName} (1200×675px, ${(blob.size / 1024).toFixed(1)} KB)`;
                     document.getElementById('da-preview-area').style.display = 'flex';
                 } else {
@@ -1742,20 +1828,26 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
             setProgress(35, 'Bước 3/7: Đang trích xuất văn bản...');
             const geminiFiles = stagedFiles.filter(f => f.sendToGemini);
             let combinedText = '';
-            for (const item of (geminiFiles.length > 0 ? geminiFiles : [stagedFiles[0]])) {
-                if (/\.pdf$/i.test(item.file.name)) {
-                    logStatus(`Đang đọc chữ từ "${item.file.name}"...`, 'info');
-                    const pdfData = await item.file.arrayBuffer();
-                    const pdfDoc = await window.pdfjsLib.getDocument({ data: pdfData }).promise;
-                    combinedText += `\n\n=== TỆP: ${item.file.name} (${pdfDoc.numPages} trang) ===\n`;
-                    for (let p = 1; p <= pdfDoc.numPages; p++) {
-                        const page = await pdfDoc.getPage(p);
-                        const tc = await page.getTextContent();
-                        combinedText += `\n--- Trang ${p} ---\n` + tc.items.map(it => it.str).join(' ');
+            try {
+                for (const item of (geminiFiles.length > 0 ? geminiFiles : [stagedFiles[0]])) {
+                    if (/\.pdf$/i.test(item.file.name)) {
+                        logStatus(`Đang đọc chữ từ "${item.file.name}"...`, 'info');
+                        const pdfDoc = await getPdfDocForFile(item.file);
+                        combinedText += `\n\n=== TỆP: ${item.file.name} (${pdfDoc.numPages} trang) ===\n`;
+                        for (let p = 1; p <= pdfDoc.numPages; p++) {
+                            const page = await withTimeout(pdfDoc.getPage(p), 10000, `mở trang ${p} của "${item.file.name}"`);
+                            const tc = await withTimeout(page.getTextContent(), 10000, `trích xuất chữ trang ${p}`);
+                            combinedText += `\n--- Trang ${p} ---\n` + tc.items.map(it => it.str).join(' ');
+                        }
+                    } else {
+                        combinedText += `\n\n=== TỆP ĐÍNH KÈM: ${item.file.name} ===\n`;
                     }
-                } else {
-                    combinedText += `\n\n=== TỆP ĐÍNH KÈM: ${item.file.name} ===\n`;
                 }
+            } finally {
+                for (const docObj of pdfDocCache.values()) {
+                    try { await docObj.destroy(); } catch (e) { }
+                }
+                pdfDocCache.clear();
             }
 
             let base64Cover = null;
@@ -1939,6 +2031,12 @@ YÊU CẦU ĐẦU RA (JSON thuần, không bọc markdown):
             recordPublishedDocument(cleanDocCode, finalTitle, stagedFiles[0].file.name);
             setProgress(100, '🎉 Hoàn tất 100%! Mời kiểm tra Form & bấm Lưu.');
             logStatus('🎉 HOÀN TẤT! Vui lòng kiểm tra lại bài viết trên Form và bấm nút "Lưu".', 'success');
+
+            // Xóa hàng đợi file cũ để lượt tạo bài tiếp theo không bị dính file của bài trước
+            stagedFiles = [];
+            renderFileList();
+            const previewArea = document.getElementById('da-preview-area');
+            if (previewArea) previewArea.style.display = 'none';
 
             setTimeout(() => {
                 modalOverlay.classList.remove('show');
